@@ -1,0 +1,123 @@
+"""MCP client manager — connects to MCP servers and bridges tools to OpenAI format."""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+from mcp import ClientSession, StdioServerParameters, types
+from mcp.client.stdio import stdio_client
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_CONFIG_PATH = Path("mcp_servers.json")
+
+
+class MCPBridge:
+    """Manages connections to MCP servers and converts tools to OpenAI function-calling format."""
+
+    def __init__(self) -> None:
+        # server_name -> (session, read/write context managers that must stay alive)
+        self._sessions: dict[str, ClientSession] = {}
+        self._contexts: list[Any] = []  # keep context managers alive
+        self._tools: dict[str, tuple[str, types.Tool]] = {}  # tool_name -> (server_name, Tool)
+
+    async def connect(self, config_path: Path = DEFAULT_CONFIG_PATH) -> None:
+        """Read MCP server config and connect to each server."""
+        if not config_path.exists():
+            logger.info("No MCP server config found at %s — running without tools.", config_path)
+            return
+
+        config = json.loads(config_path.read_text())
+        servers = config.get("mcpServers", {})
+
+        for name, server_conf in servers.items():
+            try:
+                await self._connect_stdio(name, server_conf)
+            except Exception:
+                logger.exception("Failed to connect to MCP server '%s'", name)
+
+    async def _connect_stdio(self, name: str, conf: dict) -> None:
+        """Connect to a stdio-based MCP server."""
+        params = StdioServerParameters(
+            command=conf["command"],
+            args=conf.get("args", []),
+            env=conf.get("env"),
+        )
+
+        # We need to keep the context managers alive for the lifetime of the bridge.
+        # Use __aenter__ manually so we can clean up in disconnect().
+        transport_cm = stdio_client(params)
+        read, write = await transport_cm.__aenter__()
+        self._contexts.append(transport_cm)
+
+        session_cm = ClientSession(read, write)
+        session = await session_cm.__aenter__()
+        self._contexts.append(session_cm)
+
+        await session.initialize()
+        self._sessions[name] = session
+
+        # Discover tools
+        tools_result = await session.list_tools()
+        for tool in tools_result.tools:
+            self._tools[tool.name] = (name, tool)
+            logger.info("Discovered tool '%s' from server '%s'", tool.name, name)
+
+    def get_openai_tools(self) -> list[dict]:
+        """Convert all MCP tools to OpenAI function-calling format."""
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description or "",
+                    "parameters": tool.inputSchema,
+                },
+            }
+            for _, tool in self._tools.values()
+        ]
+
+    def tool_names(self) -> list[str]:
+        """Return names of all available tools."""
+        return list(self._tools.keys())
+
+    async def call_tool(self, name: str, arguments: dict) -> str:
+        """Dispatch a tool call to the correct MCP server and return the text result."""
+        if name not in self._tools:
+            return f"Error: unknown tool '{name}'"
+
+        server_name, _ = self._tools[name]
+        session = self._sessions[server_name]
+
+        result = await session.call_tool(name, arguments=arguments)
+
+        # Extract text from content blocks
+        parts = []
+        for block in result.content:
+            if isinstance(block, types.TextContent):
+                parts.append(block.text)
+            else:
+                parts.append(str(block))
+        return "\n".join(parts)
+
+    async def disconnect(self) -> None:
+        """Shut down all MCP sessions and transports."""
+        for ctx in reversed(self._contexts):
+            try:
+                await ctx.__aexit__(None, None, None)
+            except Exception:
+                logger.exception("Error closing MCP context")
+        self._contexts.clear()
+        self._sessions.clear()
+        self._tools.clear()
+
+    @property
+    def has_tools(self) -> bool:
+        return len(self._tools) > 0
+
+    @property
+    def server_count(self) -> int:
+        return len(self._sessions)

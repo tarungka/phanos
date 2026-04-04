@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Phanos</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            background: #1a1a2e;
+            color: #eee;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+        header {
+            padding: 1rem;
+            text-align: center;
+            background: #16213e;
+            border-bottom: 1px solid #0f3460;
+        }
+        header h1 { font-size: 1.2rem; color: #e94560; }
+        header p { font-size: 0.8rem; color: #888; margin-top: 0.25rem; }
+        #messages {
+            flex: 1;
+            overflow-y: auto;
+            padding: 1rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.75rem;
+        }
+        .msg {
+            max-width: 80%;
+            padding: 0.75rem 1rem;
+            border-radius: 12px;
+            line-height: 1.5;
+            white-space: pre-wrap;
+            word-wrap: break-word;
+        }
+        .msg.user {
+            align-self: flex-end;
+            background: #0f3460;
+            color: #fff;
+        }
+        .msg.assistant {
+            align-self: flex-start;
+            background: #16213e;
+            border: 1px solid #0f3460;
+        }
+        .msg.tool-call {
+            align-self: flex-start;
+            background: #2a1a0a;
+            border: 1px solid #e9a560;
+            font-size: 0.85rem;
+            max-width: 90%;
+        }
+        .msg.tool-call .tool-name { color: #e9a560; font-weight: bold; }
+        .msg.tool-call .tool-result { color: #aaa; margin-top: 0.5rem; }
+        .msg.info {
+            align-self: center;
+            color: #888;
+            font-size: 0.85rem;
+        }
+        .msg.error {
+            align-self: center;
+            color: #e94560;
+            font-size: 0.85rem;
+        }
+        #input-area {
+            display: flex;
+            padding: 1rem;
+            background: #16213e;
+            border-top: 1px solid #0f3460;
+            gap: 0.5rem;
+        }
+        #input {
+            flex: 1;
+            padding: 0.75rem 1rem;
+            border: 1px solid #0f3460;
+            border-radius: 8px;
+            background: #1a1a2e;
+            color: #eee;
+            font-size: 1rem;
+            outline: none;
+        }
+        #input:focus { border-color: #e94560; }
+        #send {
+            padding: 0.75rem 1.5rem;
+            border: none;
+            border-radius: 8px;
+            background: #e94560;
+            color: #fff;
+            font-size: 1rem;
+            cursor: pointer;
+        }
+        #send:hover { background: #c73e54; }
+        #send:disabled { background: #555; cursor: not-allowed; }
+        #status {
+            text-align: center;
+            padding: 0.25rem;
+            font-size: 0.75rem;
+            color: #888;
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>Phanos</h1>
+        <p>Local LLM chatbot powered by Qwen3:14B</p>
+    </header>
+    <div id="status">Connecting...</div>
+    <div id="messages"></div>
+    <div id="input-area">
+        <input id="input" type="text" placeholder="Type a message..." autocomplete="off" disabled>
+        <button id="send" disabled>Send</button>
+    </div>
+
+    <script>
+        const messages = document.getElementById('messages');
+        const input = document.getElementById('input');
+        const sendBtn = document.getElementById('send');
+        const status = document.getElementById('status');
+        let ws;
+        let currentStreamEl = null;
+
+        function connect() {
+            const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+            ws = new WebSocket(`${proto}//${location.host}/ws/chat`);
+
+            ws.onopen = () => {
+                status.textContent = 'Connected';
+                status.style.color = '#4caf50';
+                input.disabled = false;
+                sendBtn.disabled = false;
+                input.focus();
+            };
+
+            ws.onclose = () => {
+                status.textContent = 'Disconnected — refreshing...';
+                status.style.color = '#e94560';
+                input.disabled = true;
+                sendBtn.disabled = true;
+                setTimeout(connect, 2000);
+            };
+
+            ws.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+                handleMessage(data);
+            };
+        }
+
+        function addMessage(cls, content) {
+            const div = document.createElement('div');
+            div.className = `msg ${cls}`;
+            div.textContent = content;
+            messages.appendChild(div);
+            messages.scrollTop = messages.scrollHeight;
+            return div;
+        }
+
+        function handleMessage(data) {
+            switch (data.type) {
+                case 'token':
+                    if (!currentStreamEl) {
+                        currentStreamEl = addMessage('assistant', '');
+                    }
+                    currentStreamEl.textContent += data.content;
+                    messages.scrollTop = messages.scrollHeight;
+                    break;
+
+                case 'done':
+                    currentStreamEl = null;
+                    sendBtn.disabled = false;
+                    input.disabled = false;
+                    input.focus();
+                    break;
+
+                case 'response':
+                    addMessage('assistant', data.content);
+                    sendBtn.disabled = false;
+                    input.disabled = false;
+                    input.focus();
+                    break;
+
+                case 'tool_call':
+                    const div = document.createElement('div');
+                    div.className = 'msg tool-call';
+                    div.innerHTML = `<span class="tool-name">Tool: ${escapeHtml(data.name)}</span>\n`
+                        + `Args: ${escapeHtml(JSON.stringify(data.arguments, null, 2))}\n`
+                        + `<span class="tool-result">Result: ${escapeHtml(data.result)}</span>`;
+                    messages.appendChild(div);
+                    messages.scrollTop = messages.scrollHeight;
+                    break;
+
+                case 'tools':
+                    const names = data.content.length > 0
+                        ? data.content.join(', ')
+                        : 'No tools available';
+                    addMessage('info', `Available tools: ${names}`);
+                    sendBtn.disabled = false;
+                    input.disabled = false;
+                    break;
+
+                case 'info':
+                    addMessage('info', data.content);
+                    sendBtn.disabled = false;
+                    input.disabled = false;
+                    break;
+
+                case 'error':
+                    addMessage('error', `Error: ${data.content}`);
+                    sendBtn.disabled = false;
+                    input.disabled = false;
+                    break;
+            }
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        function sendMessage() {
+            const text = input.value.trim();
+            if (!text || ws.readyState !== WebSocket.OPEN) return;
+
+            addMessage('user', text);
+            ws.send(JSON.stringify({ message: text }));
+            input.value = '';
+            sendBtn.disabled = true;
+            input.disabled = true;
+            currentStreamEl = null;
+        }
+
+        sendBtn.addEventListener('click', sendMessage);
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                sendMessage();
+            }
+        });
+
+        connect();
+    </script>
+</body>
+</html>
