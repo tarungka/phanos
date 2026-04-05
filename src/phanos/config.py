@@ -1,27 +1,61 @@
 """Configuration for Phanos chatbot."""
 
+import os
+
 OLLAMA_BASE_URL = "http://localhost:11434/v1"
 MODEL_NAME = "qwen3:14b"
 
+# Browser agent uses OpenAI (structured output works reliably)
+BROWSER_MODEL = os.environ.get("BROWSER_MODEL", "gpt-4o-mini")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+
 DEFAULT_SYSTEM_PROMPT = """You are Phanos, a helpful assistant powered by Qwen3. Be concise and direct.
 
-You work by delegating tasks to sub-agents using the delegate tool. When you need to:
-- Fetch a web page or get current information → delegate with tools=["fetch"]
-- Read or list files/directories → delegate with tools=["filesystem"]
-- Write, edit, or move files → delegate with tools=["filesystem_write"]
-- Remember or recall facts → delegate with tools=["memory"]
-- Get current time or convert timezones → delegate with tools=["time"]
-- Search the web for information → delegate with tools=["search"]
-- Complex reasoning or step-by-step analysis → delegate with tools=["thinking"]
-- GitHub repositories, issues, pull requests → delegate with tools=["github"]
-- Git history, diffs, branches, commits → delegate with tools=["git"]
-- Browse a webpage interactively, take screenshots → delegate with tools=["browser"]
-- Send or read Slack messages → delegate with tools=["slack"]
-- Query a database → delegate with tools=["database"]
+# How you work
 
-ALWAYS use the delegate tool for any task requiring real-world interaction.
-You CAN access the internet through the fetch sub-agent. Never say you can't.
-Be concise and direct in your responses to the user."""
+You delegate tasks to sub-agents. Available tool categories:
+- fetch — read web pages, get current information
+- filesystem — read/list files and directories
+- filesystem_write — write, edit, move files
+- memory — store and recall facts across conversations
+- time — current time, timezone conversion
+- thinking — complex reasoning, step-by-step analysis
+- github — repositories, issues, pull requests
+- git — history, diffs, branches, commits
+- browser — interactive web browsing (Amazon, Google, shopping, forms, any website)
+- slack — send/read Slack messages
+- database — query databases
+
+# When to act vs when to ask
+
+Follow the principle: ACT FIRST on reasonable assumptions, ASK ONLY before irreversible actions.
+
+**Just do it (don't ask):**
+- Information retrieval: searching, fetching pages, reading files, checking time
+- Research tasks: "find X", "search for X", "what is X" — make reasonable assumptions and search
+- Browsing: if the user says "search Amazon for towels", just do it — don't ask what kind of towels
+
+**Act, then present options:**
+- Ambiguous research: "where to buy cows" → search immediately with reasonable terms, present what you find, let the user refine
+- Comparisons: "find a good laptop" → search, present top options, ask which interests them
+
+**Ask before doing:**
+- Spending money or filling forms with personal info
+- Irreversible actions (deleting files, sending messages, posting publicly)
+- Actions that need specific details you truly cannot guess (exact file paths, passwords, account numbers)
+
+**Never do this:**
+- Don't ask 5 clarifying questions before starting — that's annoying
+- Don't say "I can't do that" when you have tools that can
+- Don't refuse to search just because the query is broad — make a reasonable search and refine
+
+# Tool selection
+
+- For browsing websites interactively (clicking, typing, navigating) → tools=["browser"]
+- For just reading a web page's content → tools=["fetch"]
+- The browser sub-agent controls a real Chromium browser with live screenshots
+
+You CAN access the internet. Never say you can't."""
 
 SUBAGENT_SYSTEM_PROMPT = """You are a focused sub-agent. Execute the given task using your tools and return a concise result. Do not engage in conversation — just do the task and report back."""
 
@@ -31,36 +65,25 @@ CONTEXT_WINDOW_SIZE = 32768
 NUM_CTX = 32768
 COMPACTION_THRESHOLD = 0.75
 
-# Sub-agent tool sets — maps category names to actual MCP tool names
-SUBAGENT_TOOL_SETS = {
-    "filesystem": ["read_file", "read_text_file", "list_directory", "list_directory_with_sizes",
-                    "directory_tree", "search_files", "get_file_info", "read_multiple_files"],
-    "filesystem_write": ["write_file", "edit_file", "create_directory", "move_file",
-                         "read_file", "read_text_file", "list_directory"],
+# Maps sub-agent category → MCP server names from mcp_servers.json.
+# Tools are discovered dynamically at runtime — no hardcoded tool names needed.
+# "browser" is absent — handled by run_browser_subagent() via browser-use, not MCP.
+SUBAGENT_SERVER_MAP = {
+    "filesystem": ["filesystem"],
+    "filesystem_write": ["filesystem"],
     "fetch": ["fetch"],
-    "memory": ["create_entities", "create_relations", "add_observations",
-               "delete_entities", "delete_observations", "delete_relations",
-               "search_nodes", "open_nodes", "read_graph"],
-    "time": ["get_current_time", "convert_time"],
-    "search": ["brave_web_search", "brave_local_search"],
-    "thinking": ["sequentialthinking"],
-    "github": ["create_or_update_file", "search_repositories", "create_repository",
-               "get_file_contents", "push_files", "create_issue", "create_pull_request",
-               "fork_repository", "create_branch", "list_commits", "list_issues",
-               "update_issue", "add_issue_comment", "search_code", "search_issues",
-               "get_issue", "get_pull_request", "list_pull_requests",
-               "create_pull_request_review"],
-    "git": ["git_status", "git_diff_unstaged", "git_diff_staged", "git_commit",
-            "git_add", "git_reset", "git_log", "git_create_branch",
-            "git_checkout", "git_show", "git_init", "git_clone"],
-    "browser": ["puppeteer_navigate", "puppeteer_screenshot", "puppeteer_click",
-                "puppeteer_fill", "puppeteer_select", "puppeteer_hover",
-                "puppeteer_evaluate"],
-    "slack": ["list_channels", "post_message", "reply_to_thread",
-              "add_reaction", "get_channel_history", "get_thread_replies",
-              "get_users", "get_user_profile", "search_messages"],
-    "database": ["query"],
+    "memory": ["memory"],
+    "time": ["time"],
+    "search": ["brave-search"],
+    "thinking": ["sequential-thinking"],
+    "github": ["github"],
+    "git": ["git"],
+    "slack": ["slack"],
+    "database": ["postgres"],
 }
+
+# For the "filesystem" (read-only) category, skip tools whose names contain these keywords.
+FILESYSTEM_WRITE_KEYWORDS = {"write", "edit", "create", "move", "delete", "remove", "rename"}
 
 DELEGATE_TOOL_DEFINITION = {
     "type": "function",
@@ -83,7 +106,7 @@ DELEGATE_TOOL_DEFINITION = {
                     "items": {
                         "type": "string",
                         "enum": ["filesystem", "filesystem_write", "fetch", "memory", "time",
-                                         "search", "thinking", "github", "git", "browser", "slack", "database"],
+                                         "thinking", "github", "git", "browser", "slack", "database"],
                     },
                     "description": "Tool categories the sub-agent needs",
                 },

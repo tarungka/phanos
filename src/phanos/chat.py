@@ -14,12 +14,13 @@ from phanos.config import (
     CONTEXT_WINDOW_SIZE,
     DEFAULT_SYSTEM_PROMPT,
     DELEGATE_TOOL_DEFINITION,
+    FILESYSTEM_WRITE_KEYWORDS,
     MAX_TOOL_ITERATIONS,
     NUM_CTX,
     MODEL_NAME,
     OLLAMA_BASE_URL,
+    SUBAGENT_SERVER_MAP,
     SUBAGENT_SYSTEM_PROMPT,
-    SUBAGENT_TOOL_SETS,
 )
 
 if TYPE_CHECKING:
@@ -75,6 +76,31 @@ class SubAgentDone:
 
 
 @dataclass
+class SubAgentScreenshot:
+    """A screenshot from the browser sub-agent."""
+    image: str      # URL path to saved screenshot
+    action: str     # what happened
+    thinking: str   # model's evaluation/planning
+    step: int       # step number
+    url: str        # current page URL
+    duration: float = 0.0  # step duration in seconds
+
+
+@dataclass
+class SubAgentBrowserLog:
+    """A real-time log line from the browser sub-agent."""
+    message: str
+    level: str  # "info", "warning", "error"
+
+
+@dataclass
+class SubAgentBrowserFrame:
+    """A live screencast frame from the browser."""
+    data: str       # base64 JPEG
+    timestamp: float
+
+
+@dataclass
 class ApprovalRequest:
     """Request for user approval before executing a tool."""
     tool_call_id: str
@@ -117,6 +143,8 @@ class Chat:
     def __init__(self, system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> None:
         self._client = AsyncOpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
         self._messages: list[dict] = [{"role": "system", "content": system_prompt}]
+        self.active_browser_stream = None  # Set by run_browser_subagent for input forwarding
+        self._browser_running = False  # Guard against multiple simultaneous browser sessions
 
     @property
     def messages(self) -> list[dict]:
@@ -153,24 +181,28 @@ class Chat:
         """Run a sub-agent with fresh context. Yields progress events."""
         subagent = Chat(system_prompt=SUBAGENT_SYSTEM_PROMPT)
 
-        # Collect tool names from requested categories
-        tool_names_set: set[str] = set()
-        for cat in tool_categories:
-            tool_names_set.update(SUBAGENT_TOOL_SETS.get(cat, []))
-
-        # Build OpenAI tool list
+        # Dynamically discover tools from MCP servers mapped to requested categories
         tools = []
-        for name in tool_names_set:
-            if name in mcp_bridge._tools:
-                _, tool = mcp_bridge._tools[name]
-                tools.append({
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description or "",
-                        "parameters": tool.inputSchema,
-                    },
-                })
+        seen: set[str] = set()
+        for cat in tool_categories:
+            for server_name in SUBAGENT_SERVER_MAP.get(cat, []):
+                for tool_name, tool in mcp_bridge.get_tools_by_server(server_name):
+                    if tool_name in seen:
+                        continue
+                    # For read-only filesystem category, skip write tools
+                    if cat == "filesystem" and any(
+                        kw in tool_name.lower() for kw in FILESYSTEM_WRITE_KEYWORDS
+                    ):
+                        continue
+                    seen.add(tool_name)
+                    tools.append({
+                        "type": "function",
+                        "function": {
+                            "name": tool.name,
+                            "description": tool.description or "",
+                            "parameters": tool.inputSchema,
+                        },
+                    })
 
         subagent._messages.append({"role": "user", "content": task})
 
@@ -255,6 +287,45 @@ class Chat:
             return
 
         yield SubAgentDone(result="[Sub-agent reached max iterations without completing]")
+
+    async def run_browser_subagent(
+        self,
+        task: str,
+    ) -> AsyncGenerator[SubAgentScreenshot | SubAgentBrowserLog | SubAgentBrowserFrame | SubAgentDone, None]:
+        """Run a browser automation sub-agent with live streaming."""
+        if self._browser_running:
+            yield SubAgentDone(result="A browser session is already running. Please wait for it to finish.")
+            return
+
+        self._browser_running = True
+        try:
+            from phanos.browser_agent import (
+                run_browser_task, BrowserStep, BrowserLog,
+                BrowserLiveFrame, BrowserStreamReady, BrowserDone,
+            )
+
+            async for event in run_browser_task(task=task, headless=True):
+                if isinstance(event, BrowserStreamReady):
+                    self.active_browser_stream = event.stream
+                elif isinstance(event, BrowserLiveFrame):
+                    yield SubAgentBrowserFrame(data=event.data, timestamp=event.timestamp)
+                elif isinstance(event, BrowserStep):
+                    yield SubAgentScreenshot(
+                        image=event.screenshot,
+                        action=event.action,
+                        thinking=event.thinking,
+                        step=event.step,
+                        url=event.url,
+                        duration=event.duration,
+                    )
+                elif isinstance(event, BrowserLog):
+                    yield SubAgentBrowserLog(message=event.message, level=event.level)
+                elif isinstance(event, BrowserDone):
+                    self.active_browser_stream = None
+                    yield SubAgentDone(result=event.result)
+        finally:
+            self._browser_running = False
+            self.active_browser_stream = None
 
     async def send(
         self,
@@ -346,10 +417,21 @@ class Chat:
                         yield SubAgentStart(task=task_desc, tools=tool_cats)
 
                         final_result = ""
-                        async for progress in self.run_subagent(task_desc, tool_cats, mcp_bridge, approve_tool):
-                            if isinstance(progress, SubAgentDone):
-                                final_result = progress.result
-                            yield progress  # Forward all progress to caller
+
+                        if "browser" in tool_cats:
+                            # Browser sub-agent: DON'T block — yield a marker and let app.py run it in background
+                            yield ToolCall(id=tc["id"], name="delegate_browser", arguments=args, result="[browser session started]")
+                            self._messages.append({
+                                "role": "tool",
+                                "tool_call_id": tc["id"],
+                                "content": "[browser session started — user can continue chatting]",
+                            })
+                            continue
+                        else:
+                            async for progress in self.run_subagent(task_desc, tool_cats, mcp_bridge, approve_tool):
+                                if isinstance(progress, SubAgentDone):
+                                    final_result = progress.result
+                                yield progress
 
                         yield ToolCall(id=tc["id"], name="delegate", arguments=args, result=final_result)
                         self._messages.append({

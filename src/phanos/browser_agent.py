@@ -1,0 +1,398 @@
+"""Browser automation sub-agent using browser-use + CDP screencast."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import uuid
+from collections.abc import AsyncGenerator
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+
+from phanos.config import BROWSER_MODEL, OPENAI_API_KEY
+from phanos.browser_stream import BrowserStream, BrowserFrame
+
+logger = logging.getLogger(__name__)
+
+SCREENSHOTS_DIR = Path("data/screenshots")
+
+
+@dataclass
+class BrowserStep:
+    """A completed browser step with details."""
+    screenshot: str  # URL path to saved screenshot
+    action: str
+    thinking: str
+    step: int
+    url: str
+    duration: float
+
+
+@dataclass
+class BrowserLog:
+    """A real-time log line from the browser agent."""
+    message: str
+    level: str
+
+
+@dataclass
+class BrowserLiveFrame:
+    """A live screencast frame for real-time viewing."""
+    data: str       # base64 JPEG
+    timestamp: float
+
+
+@dataclass
+class BrowserDone:
+    """Browser agent completed."""
+    result: str
+
+
+@dataclass
+class BrowserStreamReady:
+    """Signals that the browser stream is ready for user interaction."""
+    cdp_page_url: str
+    stream: BrowserStream  # reference for input forwarding
+
+
+def _save_screenshot(b64_data: str, session_id: str, step: int) -> str:
+    SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+    filename = f"{session_id}_step{step}.jpg"
+    filepath = SCREENSHOTS_DIR / filename
+    try:
+        img_bytes = base64.b64decode(b64_data)
+        filepath.write_bytes(img_bytes)
+        return f"/api/screenshots/{filename}"
+    except Exception as e:
+        logger.warning("Failed to save screenshot: %s", e)
+        return ""
+
+
+def _format_actions(model_output) -> str:
+    if not model_output or not model_output.action:
+        return ""
+    lines = []
+    for action in model_output.action:
+        try:
+            action_dict = action.model_dump(exclude_unset=True, exclude_none=True)
+            for action_type, params in action_dict.items():
+                if action_type == "click_element":
+                    lines.append(f"Click element #{params.get('index', '?')}")
+                elif action_type == "input_text":
+                    lines.append(f'Type "{params.get("text", "")}" into element #{params.get("index", "?")}')
+                elif action_type in ("go_to_url", "navigate"):
+                    lines.append(f"Navigate to {params.get('url', '')}")
+                elif action_type == "scroll_down":
+                    lines.append("Scroll down")
+                elif action_type == "scroll_up":
+                    lines.append("Scroll up")
+                elif action_type == "go_back":
+                    lines.append("Go back")
+                elif action_type == "done":
+                    lines.append(f"Done: {params.get('text', '')}")
+                elif action_type == "extract_page_content":
+                    lines.append("Extract page content")
+                elif action_type == "send_keys":
+                    lines.append(f"Press keys: {params.get('keys', '')}")
+                else:
+                    lines.append(f"{action_type}: {params}")
+        except Exception:
+            lines.append(str(action))
+    return "\n".join(lines)
+
+
+def _format_thinking(model_output, results, metadata) -> str:
+    parts = []
+    try:
+        if model_output and hasattr(model_output, 'current_state') and model_output.current_state:
+            cs = model_output.current_state
+            if getattr(cs, 'evaluation_previous_goal', None):
+                parts.append(f"✓ Eval: {cs.evaluation_previous_goal}")
+            if getattr(cs, 'memory', None):
+                parts.append(f"📝 Memory: {cs.memory}")
+            if getattr(cs, 'next_goal', None):
+                parts.append(f"🎯 Next: {cs.next_goal}")
+    except Exception:
+        pass
+    try:
+        if results:
+            for i, r in enumerate(results):
+                if r.error:
+                    parts.append(f"❌ Action {i+1} failed: {r.error}")
+                elif r.extracted_content:
+                    parts.append(f"📄 Extracted: {r.extracted_content[:200]}")
+    except Exception:
+        pass
+    try:
+        if metadata and hasattr(metadata, 'step_end_time') and metadata.step_end_time and metadata.step_start_time:
+            parts.append(f"⏱ Step took {metadata.step_end_time - metadata.step_start_time:.1f}s")
+    except Exception:
+        pass
+    return "\n".join(parts)
+
+
+class _QueueLogHandler(logging.Handler):
+    def __init__(self, queue: asyncio.Queue, loop: asyncio.AbstractEventLoop):
+        super().__init__()
+        self._queue = queue
+        self._loop = loop
+
+    def emit(self, record: logging.LogRecord):
+        msg = record.getMessage()
+        if any(skip in msg for skip in ["HTTP Request:", "pypi.org", "version", "Did the Agent"]):
+            return
+        level = "error" if record.levelno >= logging.ERROR else "warning" if record.levelno >= logging.WARNING else "info"
+        try:
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, BrowserLog(message=msg.strip(), level=level))
+        except Exception:
+            pass
+
+
+async def _find_chrome_binary() -> str:
+    """Find the Chrome/Chromium binary path."""
+    for name in ["chromium-browser", "chromium", "google-chrome", "chrome"]:
+        proc = await asyncio.create_subprocess_exec(
+            "which", name, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, _ = await proc.communicate()
+        if proc.returncode == 0:
+            return stdout.decode().strip()
+    # Try Playwright's bundled Chromium
+    import subprocess
+    result = subprocess.run(["python", "-m", "playwright", "install", "--dry-run", "chromium"],
+                          capture_output=True, text=True)
+    # Fallback: use playwright's internal path
+    try:
+        from playwright._impl._driver import compute_driver_executable
+        driver = compute_driver_executable()
+        # Playwright stores browsers in a known location
+        import glob
+        paths = glob.glob("/home/*/.cache/ms-playwright/chromium-*/chrome-linux/chrome")
+        paths += glob.glob("/root/.cache/ms-playwright/chromium-*/chrome-linux/chrome")
+        if paths:
+            return paths[0]
+    except Exception:
+        pass
+    raise RuntimeError("Chrome/Chromium not found. Install with: playwright install chromium")
+
+
+_used_ports: set[int] = set()
+
+async def _start_chrome(port: int = 9222) -> tuple[asyncio.subprocess.Process, str]:
+    """Start Chrome with remote debugging and return (process, cdp_url)."""
+    # Find a free port
+    while port in _used_ports:
+        port += 1
+    # Also check if port is already in use by another process
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(f"http://127.0.0.1:{port}/json/version", timeout=1.0)
+            if resp.status_code == 200:
+                # Port already in use — skip
+                port += 1
+    except Exception:
+        pass  # Port is free
+
+    _used_ports.add(port)
+    chrome_bin = await _find_chrome_binary()
+    logger.info("Starting Chrome: %s on port %d", chrome_bin, port)
+
+    proc = await asyncio.create_subprocess_exec(
+        chrome_bin,
+        "--headless=new",
+        f"--remote-debugging-port={port}",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--window-size=1280,720",
+        "--no-first-run",
+        "--no-default-browser-check",
+        # Anti-bot-detection flags
+        "--disable-blink-features=AutomationControlled",
+        '--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+
+    # Wait for Chrome to be ready
+    cdp_http = f"http://127.0.0.1:{port}"
+    for _ in range(30):
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.get(f"{cdp_http}/json/version", timeout=1.0)
+                if resp.status_code == 200:
+                    logger.info("Chrome ready at %s", cdp_http)
+                    return proc, cdp_http
+        except Exception:
+            await asyncio.sleep(0.5)
+
+    proc.kill()
+    raise RuntimeError("Chrome failed to start within 15 seconds")
+
+
+async def _get_page_ws_url(cdp_http: str) -> str:
+    """Get the WebSocket URL of the first page."""
+    async with httpx.AsyncClient() as client:
+        resp = await client.get(f"{cdp_http}/json")
+        pages = resp.json()
+        if not pages:
+            # Create a new tab
+            resp = await client.put(f"{cdp_http}/json/new?about:blank")
+            pages = [resp.json()]
+        for page in pages:
+            if page.get("type") == "page":
+                return page["webSocketDebuggerUrl"]
+        return pages[0]["webSocketDebuggerUrl"]
+
+
+async def run_browser_task(
+    task: str,
+    headless: bool = True,
+) -> AsyncGenerator[BrowserStep | BrowserLog | BrowserLiveFrame | BrowserStreamReady | BrowserDone, None]:
+    """Run a browser automation task with live streaming."""
+    from browser_use import Agent, Browser, ChatOpenAI
+
+    logger.info("Starting browser task: %s (model: %s)", task[:100], BROWSER_MODEL)
+
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY environment variable not set.")
+
+    llm = ChatOpenAI(model=BROWSER_MODEL, api_key=OPENAI_API_KEY, timeout=60.0)
+
+    # Start Chrome externally so we can attach both browser-use AND our screencast
+    chrome_port = 9222
+    chrome_proc = None
+    stream: BrowserStream | None = None
+    frame_task: asyncio.Task | None = None
+
+    event_queue: asyncio.Queue = asyncio.Queue()
+
+    try:
+        # Start Chrome
+        chrome_proc, cdp_http = await _start_chrome(chrome_port)
+
+        # Get the page WebSocket URL for our screencast
+        page_ws_url = await _get_page_ws_url(cdp_http)
+        logger.info("Page WebSocket: %s", page_ws_url)
+
+        # Start screencast stream
+        stream = BrowserStream(page_ws_url)
+        await stream.start()
+
+        yield BrowserStreamReady(cdp_page_url=page_ws_url, stream=stream)
+
+        # Stream live frames in background
+        async def frame_streamer():
+            while True:
+                frame = await stream.get_frame()
+                if frame is None:
+                    break
+                await event_queue.put(BrowserLiveFrame(data=frame.data, timestamp=frame.timestamp))
+
+        frame_task = asyncio.create_task(frame_streamer())
+
+        # Connect browser-use to the same Chrome
+        browser = Browser(cdp_url=cdp_http)
+
+        agent = Agent(
+            task=task,
+            llm=llm,
+            browser=browser,
+            use_vision=True,
+            max_actions_per_step=2,
+            extend_system_message=(
+                "IMPORTANT: Do EXACTLY what the task asks — nothing more. "
+                "Once the task is completed, call the done action immediately. "
+                "Do NOT click on search results, do NOT navigate further, do NOT explore "
+                "unless the task explicitly asks you to. Stop as soon as the requested action is performed."
+            ),
+        )
+
+        # Capture browser-use logs
+        log_handler = _QueueLogHandler(event_queue, asyncio.get_event_loop())
+        log_handler.setLevel(logging.INFO)
+        bu_logger = logging.getLogger("browser_use")
+        bu_logger.addHandler(log_handler)
+
+        step_count = 0
+        session_id = str(uuid.uuid4())[:8]
+
+        async def on_step_end(agent_instance):
+            nonlocal step_count
+            step_count += 1
+
+            last = agent_instance.history.history[-1] if agent_instance.history.history else None
+
+            screenshot_url = ""
+            try:
+                screenshots = agent_instance.history.screenshots(n_last=1, return_none_if_not_screenshot=False)
+                if screenshots and screenshots[0]:
+                    screenshot_url = _save_screenshot(screenshots[0], session_id, step_count)
+            except Exception:
+                pass
+
+            action_desc = _format_actions(last.model_output) if last and last.model_output else f"Step {step_count}"
+            thinking = _format_thinking(last.model_output, last.result, last.metadata) if last else ""
+            current_url = last.state.url if last and last.state else ""
+            duration = 0.0
+            try:
+                if last and last.metadata and last.metadata.step_end_time and last.metadata.step_start_time:
+                    duration = last.metadata.step_end_time - last.metadata.step_start_time
+            except Exception:
+                pass
+
+            await event_queue.put(BrowserStep(
+                screenshot=screenshot_url,
+                action=action_desc,
+                thinking=thinking,
+                step=step_count,
+                url=current_url,
+                duration=duration,
+            ))
+
+        # Run agent in background
+        async def run_agent():
+            try:
+                history = await agent.run(max_steps=25, on_step_end=on_step_end)
+                result = history.final_result() if history else "Browser task completed"
+                await event_queue.put(BrowserDone(result=result or "Browser task completed"))
+            except Exception as e:
+                logger.exception("Browser agent failed")
+                await event_queue.put(BrowserDone(result=f"Browser agent error: {e}"))
+            finally:
+                bu_logger.removeHandler(log_handler)
+                await event_queue.put(None)  # sentinel
+
+        agent_task = asyncio.create_task(run_agent())
+
+        # Yield events from queue
+        while True:
+            event = await event_queue.get()
+            if event is None:
+                break
+            yield event
+
+        await agent_task
+
+    finally:
+        # Cleanup
+        if stream:
+            try:
+                await stream.stop()
+            except Exception:
+                pass
+        if frame_task:
+            frame_task.cancel()
+        if chrome_proc:
+            try:
+                chrome_proc.terminate()
+                await asyncio.wait_for(chrome_proc.wait(), timeout=5)
+            except Exception:
+                try:
+                    chrome_proc.kill()
+                except Exception:
+                    pass
+            _used_ports.discard(chrome_port)

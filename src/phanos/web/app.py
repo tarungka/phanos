@@ -2,16 +2,26 @@
 
 import asyncio
 import json
+import logging
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("phanos")
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 
 from phanos.chat import (
-    ApprovalRequest, Chat, ContentChunk, StreamDone, SubAgentDone,
-    SubAgentStart, SubAgentThinking, SubAgentToolCall, ThinkingChunk, ToolCall, UsageInfo,
+    ApprovalRequest, Chat, ContentChunk, StreamDone, SubAgentBrowserFrame,
+    SubAgentBrowserLog, SubAgentDone, SubAgentScreenshot, SubAgentStart,
+    SubAgentThinking, SubAgentToolCall, ThinkingChunk, ToolCall, UsageInfo,
 )
 from phanos.mcp_bridge import MCPBridge
 from phanos import sessions
@@ -67,6 +77,16 @@ async def api_update_session(session_id: str, body: dict):
     return {"ok": True}
 
 
+@app.get("/api/screenshots/{filename}")
+async def api_screenshot(filename: str):
+    from fastapi.responses import FileResponse
+    filepath = Path("data/screenshots") / filename
+    if filepath.exists():
+        return FileResponse(filepath, media_type="image/jpeg")
+    return {"error": "not found"}
+
+
+
 # --- WebSocket chat ---
 
 @app.websocket("/ws/chat")
@@ -75,29 +95,77 @@ async def chat_ws(ws: WebSocket):
     chat = Chat()
     current_session: sessions.SessionData | None = None
 
+    # Queue for chat messages (non-browser-input)
+    incoming: asyncio.Queue[dict | None] = asyncio.Queue()
+    # Event for approval responses
+    approval_event = asyncio.Event()
+    approval_result: dict = {"approved": False}
+
+    async def ws_receiver():
+        """Background task: read WS messages, route browser input directly, queue the rest."""
+        try:
+            while True:
+                data = await ws.receive_text()
+                msg = json.loads(data)
+                msg_type = msg.get("type", "")
+
+                # Browser input: forward directly to BrowserStream (low latency)
+                if msg_type in ("browser_click", "browser_type", "browser_key", "browser_scroll", "browser_mouse_move"):
+                    stream = chat.active_browser_stream
+                    if stream:
+                        try:
+                            if msg_type == "browser_click":
+                                logger.info("Browser click: (%s, %s)", msg.get("x"), msg.get("y"))
+                                await stream.click(msg.get("x", 0), msg.get("y", 0))
+                            elif msg_type == "browser_type":
+                                logger.info("Browser type: %s", msg.get("text", "")[:20])
+                                await stream.type_text(msg.get("text", ""))
+                            elif msg_type == "browser_key":
+                                logger.info("Browser key: %s", msg.get("key"))
+                                await stream.key_press(msg.get("key", ""))
+                            elif msg_type == "browser_scroll":
+                                await stream.scroll(msg.get("x", 0), msg.get("y", 0), delta_y=msg.get("deltaY", -120))
+                            elif msg_type == "browser_mouse_move":
+                                await stream.mouse_move(msg.get("x", 0), msg.get("y", 0))
+                        except Exception as e:
+                            logger.error("Browser input FAILED: %s", e)
+                    else:
+                        logger.warning("Browser input dropped — no active stream (type=%s)", msg_type)
+                    continue
+
+                # Approval response: signal the waiting callback
+                if msg_type == "approval_response":
+                    approval_result["approved"] = msg.get("approved", False)
+                    approval_event.set()
+                    continue
+
+                # Everything else: queue for main loop
+                await incoming.put(msg)
+        except WebSocketDisconnect:
+            await incoming.put(None)
+        except Exception:
+            await incoming.put(None)
+
+    # Start the receiver task
+    receiver_task = asyncio.create_task(ws_receiver())
+
     async def approve_tool(req: ApprovalRequest) -> bool:
-        """Send approval request to frontend and wait for response via WS."""
+        """Send approval request and wait for response via event (not blocking WS receive)."""
+        approval_event.clear()
         await ws.send_text(json.dumps({
             "type": "approval_request",
             "tool_call_id": req.tool_call_id,
             "name": req.name,
             "arguments": req.arguments,
         }))
-        # Block here waiting for the approval response from the frontend.
-        # This works because we're inside the send() generator which is being
-        # iterated by the main loop — the main loop is awaiting us, so we can
-        # receive directly.
-        while True:
-            resp_data = await ws.receive_text()
-            resp = json.loads(resp_data)
-            if resp.get("type") == "approval_response":
-                return resp.get("approved", False)
-            # Ignore other messages while waiting for approval
+        await approval_event.wait()
+        return approval_result["approved"]
 
     try:
         while True:
-            data = await ws.receive_text()
-            msg = json.loads(data)
+            msg = await incoming.get()
+            if msg is None:
+                break
 
             # Handle session loading
             if msg.get("type") == "load_session":
@@ -178,6 +246,28 @@ async def chat_ws(ws: WebSocket):
                             "arguments": item.arguments,
                             "result": item.result[:2000],
                         }))
+                    elif isinstance(item, SubAgentScreenshot):
+                        await ws.send_text(json.dumps({
+                            "type": "subagent_screenshot",
+                            "image": item.image,
+                            "action": item.action,
+                            "thinking": item.thinking,
+                            "step": item.step,
+                            "url": item.url,
+                            "duration": item.duration,
+                        }))
+                    elif isinstance(item, SubAgentBrowserFrame):
+                        await ws.send_text(json.dumps({
+                            "type": "browser_frame",
+                            "data": item.data,
+                            "timestamp": item.timestamp,
+                        }))
+                    elif isinstance(item, SubAgentBrowserLog):
+                        await ws.send_text(json.dumps({
+                            "type": "subagent_browser_log",
+                            "message": item.message,
+                            "level": item.level,
+                        }))
                     elif isinstance(item, SubAgentDone):
                         await ws.send_text(json.dumps({
                             "type": "subagent_done",
@@ -186,12 +276,62 @@ async def chat_ws(ws: WebSocket):
                     elif isinstance(item, ApprovalRequest):
                         pass  # Already sent inside approve_tool callback
                     elif isinstance(item, ToolCall):
-                        await ws.send_text(json.dumps({
-                            "type": "tool_call",
-                            "name": item.name,
-                            "arguments": item.arguments,
-                            "result": item.result[:2000],
-                        }))
+                        if item.name == "delegate_browser":
+                            # Start browser sub-agent in BACKGROUND — don't block chat
+                            task_desc = item.arguments.get("task", "")
+
+                            async def run_browser_bg(task: str):
+                                try:
+                                    async for progress in chat.run_browser_subagent(task):
+                                        if isinstance(progress, SubAgentScreenshot):
+                                            await ws.send_text(json.dumps({
+                                                "type": "subagent_screenshot",
+                                                "image": progress.image,
+                                                "action": progress.action,
+                                                "thinking": progress.thinking,
+                                                "step": progress.step,
+                                                "url": progress.url,
+                                                "duration": progress.duration,
+                                            }))
+                                        elif isinstance(progress, SubAgentBrowserFrame):
+                                            await ws.send_text(json.dumps({
+                                                "type": "browser_frame",
+                                                "data": progress.data,
+                                                "timestamp": progress.timestamp,
+                                            }))
+                                        elif isinstance(progress, SubAgentBrowserLog):
+                                            await ws.send_text(json.dumps({
+                                                "type": "subagent_browser_log",
+                                                "message": progress.message,
+                                                "level": progress.level,
+                                            }))
+                                        elif isinstance(progress, SubAgentDone):
+                                            await ws.send_text(json.dumps({
+                                                "type": "subagent_done",
+                                                "result": progress.result[:2000],
+                                            }))
+                                except Exception as e:
+                                    logger.exception("Background browser agent error")
+                                    await ws.send_text(json.dumps({
+                                        "type": "error",
+                                        "content": f"Browser agent error: {e}",
+                                    }))
+
+                            asyncio.create_task(run_browser_bg(task_desc))
+                            # Send the start signal but DON'T block
+                            await ws.send_text(json.dumps({
+                                "type": "tool_call",
+                                "name": "delegate",
+                                "arguments": item.arguments,
+                                "result": "Browser session started — you can continue chatting",
+                            }))
+                        else:
+                            await ws.send_text(json.dumps({
+                                "type": "tool_call",
+                                "name": item.name,
+                                "arguments": item.arguments,
+                                "result": item.result[:2000],
+                            }))
                     elif isinstance(item, StreamDone):
                         await ws.send_text(json.dumps({"type": "done"}))
                     elif isinstance(item, UsageInfo):
@@ -222,14 +362,109 @@ async def chat_ws(ws: WebSocket):
                     sessions.save_session(current_session)
 
             except Exception as e:
+                logger.exception("Error processing message: %s", user_message[:100])
                 await ws.send_text(json.dumps({
                     "type": "error",
                     "content": str(e),
                 }))
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, Exception):
         if current_session:
             current_session.messages = list(chat.messages)
             sessions.save_session(current_session)
+    finally:
+        receiver_task.cancel()
+        try:
+            await receiver_task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
+# --- Debug browser session (standalone, no AI) ---
+
+@app.websocket("/ws/browser-debug")
+async def browser_debug_ws(ws: WebSocket):
+    """Standalone browser session for testing. Opens google.com, streams frames, accepts input."""
+    await ws.accept()
+    logger.info("Browser debug session started")
+
+    from phanos.browser_agent import _start_chrome, _get_page_ws_url
+    from phanos.browser_stream import BrowserStream
+
+    chrome_proc = None
+    stream = None
+
+    try:
+        # Start Chrome on a different port to avoid conflicts
+        chrome_proc, cdp_http = await _start_chrome(port=9223)
+        page_ws_url = await _get_page_ws_url(cdp_http)
+
+        stream = BrowserStream(page_ws_url)
+        await stream.start()
+
+        # Navigate to google.com
+        await stream._send("Page.navigate", {"url": "https://www.google.com"})
+        logger.info("Browser debug: navigated to google.com")
+
+        # Background: stream frames to frontend
+        async def send_frames():
+            while True:
+                frame = await stream.get_frame()
+                if frame is None:
+                    break
+                try:
+                    await ws.send_text(json.dumps({
+                        "type": "browser_frame",
+                        "data": frame.data,
+                        "timestamp": frame.timestamp,
+                    }))
+                except Exception:
+                    break
+
+        frame_task = asyncio.create_task(send_frames())
+
+        # Main loop: receive user input and forward to browser
+        while True:
+            data = await ws.receive_text()
+            msg = json.loads(data)
+            msg_type = msg.get("type", "")
+
+            if msg_type == "browser_click":
+                logger.info("Debug click: (%s, %s)", msg.get("x"), msg.get("y"))
+                await stream.click(msg.get("x", 0), msg.get("y", 0))
+            elif msg_type == "browser_type":
+                logger.info("Debug type: %s", msg.get("text", "")[:20])
+                await stream.type_text(msg.get("text", ""))
+            elif msg_type == "browser_key":
+                logger.info("Debug key: %s", msg.get("key"))
+                await stream.key_press(msg.get("key", ""))
+            elif msg_type == "browser_scroll":
+                await stream.scroll(msg.get("x", 0), msg.get("y", 0), delta_y=msg.get("deltaY", -120))
+            elif msg_type == "browser_mouse_move":
+                await stream.mouse_move(msg.get("x", 0), msg.get("y", 0))
+            elif msg_type == "browser_navigate":
+                url = msg.get("url", "")
+                if url:
+                    await stream._send("Page.navigate", {"url": url})
+
+    except WebSocketDisconnect:
+        logger.info("Browser debug session disconnected")
+    except Exception as e:
+        logger.exception("Browser debug error")
+    finally:
+        if stream:
+            try:
+                await stream.stop()
+            except Exception:
+                pass
+        if chrome_proc:
+            try:
+                chrome_proc.terminate()
+                await asyncio.wait_for(chrome_proc.wait(), timeout=5)
+            except Exception:
+                try:
+                    chrome_proc.kill()
+                except Exception:
+                    pass
 
 
 # Serve frontend static files (must be after all routes)

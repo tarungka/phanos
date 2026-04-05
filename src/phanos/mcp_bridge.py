@@ -34,11 +34,18 @@ class MCPBridge:
         config = json.loads(config_path.read_text())
         servers = config.get("mcpServers", {})
 
+        connected = 0
         for name, server_conf in servers.items():
             try:
                 await self._connect_stdio(name, server_conf)
+                connected += 1
             except Exception:
                 logger.exception("Failed to connect to MCP server '%s'", name)
+
+        logger.info(
+            "MCP: connected %d/%d servers, discovered %d tools",
+            connected, len(servers), len(self._tools),
+        )
 
     async def _connect_stdio(self, name: str, conf: dict) -> None:
         """Connect to a stdio-based MCP server."""
@@ -84,6 +91,18 @@ class MCPBridge:
     def tool_names(self) -> list[str]:
         """Return names of all available tools."""
         return list(self._tools.keys())
+
+    def get_tools_by_server(self, server_name: str) -> list[tuple[str, types.Tool]]:
+        """Return all tools discovered from a specific MCP server."""
+        return [
+            (name, tool)
+            for name, (srv, tool) in self._tools.items()
+            if srv == server_name
+        ]
+
+    def connected_servers(self) -> set[str]:
+        """Return the set of server names that connected successfully."""
+        return set(self._sessions.keys())
 
 
     async def call_tool(self, name: str, arguments: dict) -> str:

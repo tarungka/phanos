@@ -36,11 +36,7 @@
     },
     "git": {
       "command": "uvx",
-      "args": ["mcp-server-git", "--repository", "/mnt/md0/github"]
-    },
-    "puppeteer": {
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-puppeteer"]
+      "args": ["mcp-server-git", "--repository", "/mnt/md0/github/phanos"]
     },
     "slack": {
       "command": "npx",
@@ -51,8 +47,8 @@
       }
     },
     "postgres": {
-      "command": "npx",
-      "args": ["-y", "@zeddotdev/postgres-context-server", "postgresql://user:pass@localhost:5432/dbname"]
+      "command": "uvx",
+      "args": ["postgres-mcp-server", "postgresql://mononest:mononest@localhost:5432/mononest_dev"]
     }
   }
 }
