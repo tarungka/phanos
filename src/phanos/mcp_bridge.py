@@ -10,6 +10,7 @@ from typing import Any
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_PATH = Path("mcp_servers.json")
@@ -83,6 +84,7 @@ class MCPBridge:
     def tool_names(self) -> list[str]:
         """Return names of all available tools."""
         return list(self._tools.keys())
+
 
     async def call_tool(self, name: str, arguments: dict) -> str:
         """Dispatch a tool call to the correct MCP server and return the text result."""
