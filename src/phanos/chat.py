@@ -381,9 +381,27 @@ class Chat:
 
                 self._messages.append({"role": "assistant", "content": full_content or None, "tool_calls": tc_list})
 
+                # Known delegation categories — if the model hallucinates a direct tool call
+                # with one of these names (e.g. `browser(queries=...)`), rewrite it into a
+                # delegate call so it still works.
+                _known_cats = set(SUBAGENT_SERVER_MAP.keys()) | {"browser"}
+
                 for tc in tool_calls_acc:
                     args_raw = tc.get("arguments", "")
                     args = json.loads(args_raw) if isinstance(args_raw, str) and args_raw else (args_raw if isinstance(args_raw, dict) else {})
+
+                    if tc["name"] in _known_cats and tc["name"] != "delegate":
+                        original_cat = tc["name"]
+                        queries = args.get("queries")
+                        task_text = (
+                            args.get("task")
+                            or args.get("query")
+                            or args.get("q")
+                            or (queries[0] if isinstance(queries, list) and queries else "")
+                            or json.dumps(args)
+                        )
+                        args = {"task": task_text, "tools": [original_cat]}
+                        tc = {"id": tc["id"], "name": "delegate"}
 
                     # Handle delegate tool — spawn sub-agent with streaming progress
                     if tc["name"] == "delegate":
