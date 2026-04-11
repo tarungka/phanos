@@ -603,19 +603,31 @@ async def chat_ws(ws: WebSocket):
                                         elif isinstance(progress, BrowserDone):
                                             final_result = progress.result
 
-                                    # Detect the [AWAIT_USER] pause marker that the browser-use agent
-                                    # emits when it hits an OTP/password/captcha/2FA step. In that
-                                    # case we do NOT push a historical card yet — the panel stays
-                                    # open with a banner so the user can take control, finish the
-                                    # step, and tell the chat to continue.
-                                    is_await = final_result.lstrip().startswith("[AWAIT_USER]")
+                                    # Detect the [AWAIT_USER] pause marker (OTP / password / captcha)
+                                    # and the [BAD_TASK] refusal marker (incoherent task text).
+                                    stripped = final_result.lstrip()
+                                    is_await = stripped.startswith("[AWAIT_USER]")
+                                    is_bad = stripped.startswith("[BAD_TASK]")
 
-                                    tool_content = (
-                                        f"[Browser paused — waiting for user to complete a human-only step: "
-                                        f"{final_result.lstrip().removeprefix('[AWAIT_USER]').strip()}]"
-                                        if is_await
-                                        else f"[Browser result]: {final_result}"
-                                    )
+                                    if is_await:
+                                        tool_content = (
+                                            f"[Browser paused — waiting for user to complete a human-only step: "
+                                            f"{stripped.removeprefix('[AWAIT_USER]').strip()}]"
+                                        )
+                                    elif is_bad:
+                                        reason = stripped.removeprefix("[BAD_TASK]").strip()
+                                        tool_content = (
+                                            f"[Browser refused the task as malformed: {reason} "
+                                            f"Retry with a clear natural-language task that includes "
+                                            f"a URL or explicit action.]"
+                                        )
+                                        logger.warning(
+                                            "ws=%s run_browser_bg: BAD_TASK refusal — task=%r reason=%r",
+                                            ws_id, task[:200], reason,
+                                        )
+                                    else:
+                                        tool_content = f"[Browser result]: {final_result}"
+
                                     for m in chat.messages:
                                         if m.get("role") == "tool" and m.get("tool_call_id") == tool_call_id:
                                             m["content"] = tool_content
@@ -629,13 +641,15 @@ async def chat_ws(ws: WebSocket):
                                     if is_await:
                                         await ws.send_text(json.dumps({
                                             "type": "browser_panel_await",
-                                            "reason": final_result.lstrip().removeprefix("[AWAIT_USER]").strip(),
+                                            "reason": stripped.removeprefix("[AWAIT_USER]").strip(),
                                             "original_task": task,
                                         }))
                                     else:
+                                        # Both normal completions and BAD_TASK refusals render
+                                        # as a finished BrowserCard in the chat history.
                                         await ws.send_text(json.dumps({
                                             "type": "browser_panel_done",
-                                            "result": final_result[:2000],
+                                            "result": (tool_content if is_bad else final_result)[:2000],
                                             "steps": steps_captured,
                                         }))
 
