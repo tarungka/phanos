@@ -25,6 +25,7 @@ from phanos.chat import (
 )
 from phanos.mcp_bridge import MCPBridge
 from phanos import sessions
+from phanos.settings import get_settings, save_settings, set_global
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent.parent / "frontend" / "dist"
 LEGACY_STATIC = Path(__file__).parent / "static"
@@ -40,6 +41,51 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Phanos", lifespan=lifespan)
+
+
+# --- Settings helpers ---
+
+def _mask_key(key: str) -> dict:
+    if not key:
+        return {"set": False, "preview": ""}
+    tail = key[-4:] if len(key) >= 4 else "••••"
+    return {"set": True, "preview": f"{key[:3]}•••••{tail}"}
+
+
+# --- REST API for settings ---
+
+@app.get("/api/settings")
+async def api_get_settings():
+    s = get_settings()
+    body = s.to_dict()
+    body["api_keys"] = {
+        "openai": _mask_key(s.api_keys.openai),
+        "anthropic": _mask_key(s.api_keys.anthropic),
+        "gemini": _mask_key(s.api_keys.gemini),
+        "ollama_url": s.api_keys.ollama_url,
+    }
+    return body
+
+
+@app.post("/api/settings")
+async def api_post_settings(patch: dict):
+    s = get_settings()
+    for section in ("chat", "agent", "browser", "mcp", "api_keys"):
+        data = patch.get(section)
+        if not isinstance(data, dict):
+            continue
+        target = getattr(s, section)
+        for k, v in data.items():
+            # ignore masked placeholder keys (preview dicts for API keys)
+            if section == "api_keys" and isinstance(v, dict):
+                continue
+            if hasattr(target, k):
+                setattr(target, k, v)
+    if "active_preset" in patch:
+        s.active_preset = patch["active_preset"]
+    save_settings(s)
+    s.notify()
+    return await api_get_settings()
 
 
 # --- REST API for sessions ---
