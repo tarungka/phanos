@@ -15,7 +15,7 @@ import { useTheme } from "next-themes";
 import { cn } from "@/lib/utils";
 
 export function ChatView() {
-  const { messages, sendMessage, clearChat, requestTools, status, isStreaming, tools, thinkingEnabled, setThinkingEnabled, tokenUsage, sessionId, sessionList, loadSession, newSession, deleteSession, pendingApproval, respondToApproval, sendBrowserInput, timelineSummaries } = useChat();
+  const { messages, sendMessage, stopMessage, clearChat, requestTools, status, isStreaming, tools, thinkingEnabled, setThinkingEnabled, tokenUsage, sessionId, sessionList, loadSession, newSession, deleteSession, pendingApproval, respondToApproval, sendBrowserInput, timelineSummaries } = useChat();
   const { theme, setTheme } = useTheme();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -204,7 +204,9 @@ export function ChatView() {
 
         <ChatInput
           onSend={sendMessage}
-          disabled={status !== "connected" || isStreaming || !!pendingApproval}
+          onStop={stopMessage}
+          isStreaming={isStreaming}
+          disabled={status !== "connected" || !!pendingApproval}
         />
       </div>
       {timelineOpen && (

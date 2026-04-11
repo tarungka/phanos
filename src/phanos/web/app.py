@@ -295,6 +295,8 @@ async def chat_ws(ws: WebSocket):
     # Event for approval responses
     approval_event = asyncio.Event()
     approval_result: dict = {"approved": False}
+    # Shared handle on the active streaming task so the receiver can cancel it
+    stream_state: dict = {"task": None}
 
     async def ws_receiver():
         """Background task: read WS messages, route browser input directly, queue the rest."""
@@ -303,6 +305,13 @@ async def chat_ws(ws: WebSocket):
                 data = await ws.receive_text()
                 msg = json.loads(data)
                 msg_type = msg.get("type", "")
+
+                # Stop button: cancel whatever chat.send is currently streaming
+                if msg_type == "stop":
+                    task = stream_state.get("task")
+                    if task is not None and not task.done():
+                        task.cancel()
+                    continue
 
                 # Browser input: forward directly to BrowserStream (low latency)
                 if msg_type in ("browser_click", "browser_type", "browser_key", "browser_scroll", "browser_mouse_move"):
@@ -408,7 +417,7 @@ async def chat_ws(ws: WebSocket):
 
             thinking_enabled = msg.get("thinking", False)
 
-            try:
+            async def _stream_chat():
                 async for item in chat.send(
                     user_message,
                     mcp_bridge=bridge,
@@ -563,19 +572,30 @@ async def chat_ws(ws: WebSocket):
                             except Exception:
                                 pass
 
-                # Auto-save session after each exchange
-                if current_session:
-                    current_session.messages = list(chat.messages)
-                    if current_session.meta.title == "New conversation" and user_message:
-                        current_session.meta.title = user_message[:60]
-                    sessions.save_session(current_session)
-
+            try:
+                stream_state["task"] = asyncio.create_task(_stream_chat())
+                await stream_state["task"]
+            except asyncio.CancelledError:
+                await ws.send_text(json.dumps({
+                    "type": "info",
+                    "content": "Generation stopped.",
+                }))
+                await ws.send_text(json.dumps({"type": "done"}))
             except Exception as e:
                 logger.exception("Error processing message: %s", user_message[:100])
                 await ws.send_text(json.dumps({
                     "type": "error",
                     "content": str(e),
                 }))
+            finally:
+                stream_state["task"] = None
+
+            # Auto-save session after each exchange (even if stopped)
+            if current_session:
+                current_session.messages = list(chat.messages)
+                if current_session.meta.title == "New conversation" and user_message:
+                    current_session.meta.title = user_message[:60]
+                sessions.save_session(current_session)
     except (WebSocketDisconnect, Exception):
         if current_session:
             current_session.messages = list(chat.messages)

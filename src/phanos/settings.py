@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
@@ -60,10 +61,12 @@ class McpSettings:
 
 @dataclass
 class ApiKeys:
-    openai: str = ""
-    anthropic: str = ""
-    gemini: str = ""
-    ollama_url: str = OLLAMA_BASE_URL
+    # Defaults fall back to the matching env var so existing shells "just work"
+    # without forcing the user into Settings → API Keys. settings.json always wins.
+    openai: str = field(default_factory=lambda: os.environ.get("OPENAI_API_KEY", ""))
+    anthropic: str = field(default_factory=lambda: os.environ.get("ANTHROPIC_API_KEY", ""))
+    gemini: str = field(default_factory=lambda: os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", ""))
+    ollama_url: str = field(default_factory=lambda: os.environ.get("OLLAMA_BASE_URL", OLLAMA_BASE_URL))
 
 
 @dataclass

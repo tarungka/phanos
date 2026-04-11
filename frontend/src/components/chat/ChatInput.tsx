@@ -1,14 +1,16 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import { Button } from "@/components/ui/button";
-import { ArrowUp, Paperclip, X, FileText, ImageIcon } from "lucide-react";
+import { ArrowUp, Paperclip, X, FileText, ImageIcon, Square } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 type Props = {
   onSend: (message: string, image?: { name: string; dataUrl: string }) => void;
+  onStop?: () => void;
+  isStreaming?: boolean;
   disabled?: boolean;
 };
 
-export function ChatInput({ onSend, disabled }: Props) {
+export function ChatInput({ onSend, onStop, isStreaming, disabled }: Props) {
   const [value, setValue] = useState("");
   const [attachedFile, setAttachedFile] = useState<{ name: string; content: string; isImage?: boolean; dataUrl?: string } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -44,7 +46,11 @@ export function ChatInput({ onSend, disabled }: Props) {
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      handleSend();
+      if (isStreaming) {
+        onStop?.();
+      } else {
+        handleSend();
+      }
     }
   };
 
@@ -136,22 +142,33 @@ export function ChatInput({ onSend, disabled }: Props) {
               value={value}
               onChange={handleInput}
               onKeyDown={handleKeyDown}
-              placeholder={attachedFile ? `Ask about ${attachedFile.name}...` : "Send a message..."}
-              disabled={disabled}
+              placeholder={isStreaming ? "Generating… press Stop or Enter to interrupt" : attachedFile ? `Ask about ${attachedFile.name}...` : "Send a message..."}
+              disabled={disabled && !isStreaming}
               rows={1}
               className="flex-1 resize-none bg-transparent px-2 py-2 text-sm placeholder:text-muted-foreground focus:outline-none disabled:opacity-50"
             />
-            <Button
-              size="icon"
-              onClick={handleSend}
-              disabled={disabled || !hasContent}
-              className={cn(
-                "h-9 w-9 shrink-0 rounded-full transition-all",
-                hasContent && !disabled ? "bg-brand text-brand-foreground hover:bg-brand/90" : ""
-              )}
-            >
-              <ArrowUp className="h-4 w-4" />
-            </Button>
+            {isStreaming ? (
+              <Button
+                size="icon"
+                onClick={onStop}
+                className="h-9 w-9 shrink-0 rounded-full bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-all"
+                title="Stop generating"
+              >
+                <Square className="h-4 w-4 fill-current" />
+              </Button>
+            ) : (
+              <Button
+                size="icon"
+                onClick={handleSend}
+                disabled={disabled || !hasContent}
+                className={cn(
+                  "h-9 w-9 shrink-0 rounded-full transition-all",
+                  hasContent && !disabled ? "bg-brand text-brand-foreground hover:bg-brand/90" : ""
+                )}
+              >
+                <ArrowUp className="h-4 w-4" />
+              </Button>
+            )}
           </div>
         </div>
         <p className="mt-2 text-center text-[11px] text-muted-foreground/40">

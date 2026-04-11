@@ -44,6 +44,13 @@ class OpenAICompatProvider:
 
         stream = await self._client.chat.completions.create(**kwargs)
 
+        # Runaway-reasoning guard: some Ollama builds emit reasoning tokens on
+        # delta.model_extra["reasoning"] that don't count against max_tokens, so
+        # the stream can generate prose indefinitely. Cap the total reasoning
+        # characters we'll emit per turn at ~16 KB (~4k tokens).
+        _reasoning_cap_chars = 16000
+        reasoning_chars_seen = 0
+
         pending_tool_calls: dict[int, dict] = {}
         async for chunk in stream:
             # Usage-only frame (no choices) — emitted as the final chunk when include_usage=True
@@ -64,6 +71,13 @@ class OpenAICompatProvider:
             if hasattr(delta, "model_extra") and delta.model_extra:
                 reasoning = delta.model_extra.get("reasoning")
             if reasoning:
+                reasoning_chars_seen += len(reasoning)
+                if reasoning_chars_seen > _reasoning_cap_chars:
+                    yield ChatChunk(
+                        thinking="\n\n[reasoning truncated — cap reached]",
+                        finish_reason="length",
+                    )
+                    return
                 yield ChatChunk(thinking=reasoning)
 
             if delta.content:

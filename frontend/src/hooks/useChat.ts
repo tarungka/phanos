@@ -496,6 +496,10 @@ export function useChat() {
     wsRef.current?.sendRaw(event);
   }, []);
 
+  const stopMessage = useCallback(() => {
+    wsRef.current?.sendRaw({ type: "stop" });
+  }, []);
+
   const clearChat = useCallback(() => {
     setMessages([]);
     wsRef.current?.send("/clear");
@@ -508,6 +512,7 @@ export function useChat() {
   return {
     messages,
     sendMessage,
+    stopMessage,
     clearChat,
     requestTools,
     status,
