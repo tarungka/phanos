@@ -11,12 +11,11 @@ from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 
 
+from phanos.paths import MCP_CONFIG_PATH
+
 logger = logging.getLogger(__name__)
 
-# Anchored to the project root so the bridge finds the config no matter where
-# the server was launched from (frontend/ vs project root, etc).
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "mcp_servers.json"
+DEFAULT_CONFIG_PATH = MCP_CONFIG_PATH
 
 
 class MCPBridge:

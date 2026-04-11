@@ -26,13 +26,9 @@ import os
 from pathlib import Path
 from typing import Any
 
-# Anchor the default log directory to the project root so that launching the
-# server from any CWD (e.g. `cd frontend && python -m phanos.web.app`) always
-# writes to the same canonical location. `__file__` is at
-# `<project>/src/phanos/logging_setup.py`, so three parents up is the project.
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-_DEFAULT_LOG_DIR = _PROJECT_ROOT / "data" / "logs"
-_DEFAULT_LOG_FILE = _DEFAULT_LOG_DIR / "phanos.log"
+from phanos.paths import LOGS_DIR
+
+_DEFAULT_LOG_FILE = LOGS_DIR / "phanos.log"
 _DEFAULT_MAX_BYTES = 25 * 1024 * 1024  # 25 MB
 _DEFAULT_BACKUP_COUNT = 5
 

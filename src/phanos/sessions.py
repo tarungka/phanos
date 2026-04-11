@@ -9,9 +9,9 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-logger = logging.getLogger("phanos.sessions")
+from phanos.paths import SESSIONS_DIR
 
-SESSIONS_DIR = Path("data/sessions")
+logger = logging.getLogger("phanos.sessions")
 
 
 @dataclass

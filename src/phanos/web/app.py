@@ -206,7 +206,8 @@ async def api_update_session(session_id: str, body: dict):
 @app.get("/api/screenshots/{filename}")
 async def api_screenshot(filename: str):
     from fastapi.responses import FileResponse
-    filepath = Path("data/screenshots") / filename
+    from phanos.paths import SCREENSHOTS_DIR
+    filepath = SCREENSHOTS_DIR / filename
     if filepath.exists():
         return FileResponse(filepath, media_type="image/jpeg")
     return {"error": "not found"}

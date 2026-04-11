@@ -18,10 +18,11 @@ from phanos.config import (
     NUM_CTX,
     OLLAMA_BASE_URL,
 )
+from phanos.paths import SETTINGS_PATH
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SETTINGS_PATH = Path("data/settings.json")
+DEFAULT_SETTINGS_PATH = SETTINGS_PATH
 
 
 @dataclass

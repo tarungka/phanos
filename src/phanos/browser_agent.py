@@ -14,11 +14,9 @@ import httpx
 
 from phanos.settings import get_settings
 from phanos.browser_stream import BrowserStream, BrowserFrame
+from phanos.paths import SCREENSHOTS_DIR, CHROME_PROFILE_DIR
 
 logger = logging.getLogger("phanos.browser")
-
-SCREENSHOTS_DIR = Path("data/screenshots")
-CHROME_PROFILE_DIR = Path("data/chrome-profile")
 
 
 @dataclass
