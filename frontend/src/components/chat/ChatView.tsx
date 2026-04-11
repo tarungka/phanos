@@ -206,7 +206,6 @@ export function ChatView() {
                 searchQuery={searchOpen ? searchState.query : ""}
                 highlightMessageId={scrollToMessageId || searchState.currentMatchMessageId}
                 onSend={sendMessage}
-                onBrowserInput={sendBrowserInput}
               />
 
               {pendingApproval && (

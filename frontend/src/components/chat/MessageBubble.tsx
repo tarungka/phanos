@@ -29,7 +29,6 @@ type Props = {
   message: ChatMessage;
   searchQuery?: string;
   isHighlighted?: boolean;
-  onBrowserInput?: (event: Record<string, unknown>) => void;
 };
 
 function highlightText(text: string, query: string): React.ReactNode {
@@ -43,7 +42,7 @@ function highlightText(text: string, query: string): React.ReactNode {
   );
 }
 
-export function MessageBubble({ message, searchQuery, isHighlighted, onBrowserInput }: Props) {
+export function MessageBubble({ message, searchQuery, isHighlighted }: Props) {
   const [copied, setCopied] = useState(false);
 
   if (message.role === "info") {
@@ -89,14 +88,12 @@ export function MessageBubble({ message, searchQuery, isHighlighted, onBrowserIn
       )}
 
       {/* Browser card */}
-      {(message.browserScreenshots?.length || message.browserLiveFrame) ? (
+      {message.browserScreenshots?.length ? (
         <div className="mb-2 ml-10">
           <BrowserCard
             screenshots={message.browserScreenshots || []}
             isBrowsing={message.isBrowsing ?? false}
             logs={message.browserLogs}
-            liveFrame={message.browserLiveFrame}
-            onBrowserInput={onBrowserInput}
           />
         </div>
       ) : null}
