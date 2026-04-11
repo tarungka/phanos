@@ -73,15 +73,20 @@ async def api_get_settings():
 @app.post("/api/settings")
 async def api_post_settings(patch: dict):
     s = get_settings()
-    for section in ("chat", "agent", "browser", "mcp", "api_keys"):
+    # Handle api_keys specially: accept raw strings, ignore masked dict shapes
+    if isinstance(patch.get("api_keys"), dict):
+        target = s.api_keys
+        for k, v in patch["api_keys"].items():
+            if k == "ollama_url" and isinstance(v, str):
+                target.ollama_url = v
+            elif k in ("openai", "anthropic", "gemini") and isinstance(v, str) and v:
+                setattr(target, k, v)
+    for section in ("chat", "agent", "browser", "mcp"):
         data = patch.get(section)
         if not isinstance(data, dict):
             continue
         target = getattr(s, section)
         for k, v in data.items():
-            # ignore masked placeholder keys (preview dicts for API keys)
-            if section == "api_keys" and isinstance(v, dict):
-                continue
             if hasattr(target, k):
                 setattr(target, k, v)
     if "active_preset" in patch:

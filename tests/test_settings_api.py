@@ -25,3 +25,23 @@ def test_post_patch_updates_setting():
     assert r.status_code == 200
     from phanos.settings import get_settings
     assert get_settings().chat.temperature == 0.2
+
+
+def test_raw_key_string_saves():
+    s = Settings()
+    set_global(s)
+    client = TestClient(app)
+    r = client.post("/api/settings", json={"api_keys": {"openai": "sk-new"}})
+    assert r.status_code == 200
+    from phanos.settings import get_settings
+    assert get_settings().api_keys.openai == "sk-new"
+
+
+def test_masked_key_dict_ignored():
+    s = Settings()
+    s.api_keys.openai = "sk-original"
+    set_global(s)
+    client = TestClient(app)
+    client.post("/api/settings", json={"api_keys": {"openai": {"set": True, "preview": "sk-•••"}}})
+    from phanos.settings import get_settings
+    assert get_settings().api_keys.openai == "sk-original"
