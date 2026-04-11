@@ -317,6 +317,10 @@ class Chat:
         image_url: str | None = None,
     ) -> AsyncGenerator[ThinkingChunk | ContentChunk | ToolCall | SubAgentStart | ApprovalRequest | StreamDone | UsageInfo, None]:
         """Send a user message and yield chunks. Coordinator delegates to sub-agents."""
+        # Rebuild provider each turn so settings changes take effect without WS reconnect
+        self._settings = get_settings()
+        self._provider = build_provider(self._settings.chat, self._settings.api_keys)
+
         if image_url:
             # Multimodal message with image
             self._messages.append({
