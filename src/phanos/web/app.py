@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 
+import httpx
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -86,6 +88,48 @@ async def api_post_settings(patch: dict):
     save_settings(s)
     s.notify()
     return await api_get_settings()
+
+
+@app.get("/api/models/ollama")
+async def api_ollama_models():
+    s = get_settings()
+    base = s.api_keys.ollama_url.rstrip("/").removesuffix("/v1")
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            r = await client.get(f"{base}/api/tags")
+            r.raise_for_status()
+            data = r.json()
+            return {"models": [m["name"] for m in data.get("models", [])], "error": None}
+    except Exception as e:
+        return {"models": [], "error": str(e)}
+
+
+@app.post("/api/settings/test-connection")
+async def api_test_connection(body: dict):
+    provider = body.get("provider")
+    s = get_settings()
+    try:
+        if provider == "ollama":
+            async with httpx.AsyncClient(timeout=3.0) as c:
+                r = await c.get(s.api_keys.ollama_url.rstrip("/").removesuffix("/v1") + "/api/tags")
+                r.raise_for_status()
+        elif provider == "openai":
+            from openai import AsyncOpenAI
+            client = AsyncOpenAI(api_key=s.api_keys.openai)
+            await client.models.list()
+        elif provider == "anthropic":
+            from anthropic import AsyncAnthropic
+            client = AsyncAnthropic(api_key=s.api_keys.anthropic)
+            await client.models.list()
+        elif provider == "gemini":
+            from google import genai
+            client = genai.Client(api_key=s.api_keys.gemini)
+            await client.aio.models.list()
+        else:
+            return {"ok": False, "error": f"Unknown provider: {provider}"}
+        return {"ok": True, "error": None}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 
 
 # --- REST API for sessions ---
