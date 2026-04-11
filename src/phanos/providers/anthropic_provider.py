@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -45,11 +46,19 @@ def _translate_messages(messages: list[dict]) -> tuple[str, list[dict]]:
             if isinstance(content, str) and content:
                 blocks.append({"type": "text", "text": content})
             for tc in m["tool_calls"]:
+                raw_args = tc["function"].get("arguments", {})
+                if isinstance(raw_args, str):
+                    try:
+                        parsed = json.loads(raw_args) if raw_args else {}
+                    except json.JSONDecodeError:
+                        parsed = {}
+                else:
+                    parsed = raw_args or {}
                 blocks.append({
                     "type": "tool_use",
                     "id": tc["id"],
                     "name": tc["function"]["name"],
-                    "input": tc["function"].get("arguments_parsed", {}),
+                    "input": parsed,
                 })
             out.append({"role": "assistant", "content": blocks})
             continue
