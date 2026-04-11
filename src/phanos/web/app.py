@@ -583,21 +583,41 @@ async def chat_ws(ws: WebSocket):
                                         elif isinstance(progress, BrowserDone):
                                             final_result = progress.result
 
-                                    # Inject result into chat history for follow-ups
+                                    # Detect the [AWAIT_USER] pause marker that the browser-use agent
+                                    # emits when it hits an OTP/password/captcha/2FA step. In that
+                                    # case we do NOT push a historical card yet — the panel stays
+                                    # open with a banner so the user can take control, finish the
+                                    # step, and tell the chat to continue.
+                                    is_await = final_result.lstrip().startswith("[AWAIT_USER]")
+
+                                    tool_content = (
+                                        f"[Browser paused — waiting for user to complete a human-only step: "
+                                        f"{final_result.lstrip().removeprefix('[AWAIT_USER]').strip()}]"
+                                        if is_await
+                                        else f"[Browser result]: {final_result}"
+                                    )
                                     for m in chat.messages:
                                         if m.get("role") == "tool" and m.get("tool_call_id") == tool_call_id:
-                                            m["content"] = f"[Browser result]: {final_result}"
+                                            m["content"] = tool_content
                                             break
 
                                     await ws.send_text(json.dumps({
                                         "type": "browser_panel_busy",
                                         "busy": False,
                                     }))
-                                    await ws.send_text(json.dumps({
-                                        "type": "browser_panel_done",
-                                        "result": final_result[:2000],
-                                        "steps": steps_captured,
-                                    }))
+
+                                    if is_await:
+                                        await ws.send_text(json.dumps({
+                                            "type": "browser_panel_await",
+                                            "reason": final_result.lstrip().removeprefix("[AWAIT_USER]").strip(),
+                                            "original_task": task,
+                                        }))
+                                    else:
+                                        await ws.send_text(json.dumps({
+                                            "type": "browser_panel_done",
+                                            "result": final_result[:2000],
+                                            "steps": steps_captured,
+                                        }))
 
                                     if current_session:
                                         current_session.messages = list(chat.messages)

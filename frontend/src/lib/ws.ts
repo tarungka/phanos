@@ -26,6 +26,7 @@ export type ServerMessage =
   | { type: "browser_panel_log"; message: string; level: string }
   | { type: "browser_panel_busy"; busy: boolean }
   | { type: "browser_panel_done"; result: string; steps: Array<{ image: string; action: string; thinking: string; step: number; url: string; duration: number }> }
+  | { type: "browser_panel_await"; reason: string; original_task: string }
   | { type: "browser_panel_close" };
 
 export type ConnectionStatus = "connecting" | "connected" | "disconnected";

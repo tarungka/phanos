@@ -2,10 +2,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Globe, Loader2, Mouse, Terminal, X } from "lucide-react";
+import { AlertTriangle, Globe, Loader2, Mouse, Play, Terminal, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 type LogLine = { message: string; level: string };
+
+type AwaitState = { reason: string; originalTask: string };
 
 type Props = {
   sessionId: string;
@@ -13,14 +15,16 @@ type Props = {
   logs: LogLine[];
   isBusy: boolean;
   url?: string;
+  awaiting?: AwaitState | null;
   onBrowserInput: (event: Record<string, unknown>) => void;
   onClose: () => void;
+  onResume?: () => void;
 };
 
 const BROWSER_WIDTH = 1280;
 const BROWSER_HEIGHT = 720;
 
-export function BrowserPanel({ sessionId, liveFrame, logs, isBusy, url, onBrowserInput, onClose }: Props) {
+export function BrowserPanel({ sessionId, liveFrame, logs, isBusy, url, awaiting, onBrowserInput, onClose, onResume }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const logEndRef = useRef<HTMLDivElement>(null);
   const [userControl, setUserControl] = useState(false);
@@ -44,6 +48,15 @@ export function BrowserPanel({ sessionId, liveFrame, logs, isBusy, url, onBrowse
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [logs.length]);
+
+  // When the agent pauses waiting for the human, auto-enable Take Control so
+  // the user can immediately type into the canvas without an extra click.
+  useEffect(() => {
+    if (awaiting) {
+      setUserControl(true);
+      setTimeout(() => canvasRef.current?.focus(), 50);
+    }
+  }, [awaiting]);
 
   const mapCoords = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = canvasRef.current?.getBoundingClientRect();
@@ -127,6 +140,29 @@ export function BrowserPanel({ sessionId, liveFrame, logs, isBusy, url, onBrowse
           <X className="h-4 w-4" />
         </Button>
       </div>
+
+      {/* Await banner — shown when the agent paused for a human-only step */}
+      {awaiting && (
+        <div className="flex items-start gap-3 border-b border-amber-500/40 bg-amber-500/10 px-3 py-2.5">
+          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-500" />
+          <div className="flex-1 min-w-0">
+            <p className="text-xs font-semibold text-amber-500">Agent paused — waiting for you</p>
+            <p className="mt-0.5 text-xs text-foreground/90">{awaiting.reason}</p>
+            <p className="mt-1 text-[11px] text-muted-foreground">
+              Control has been handed over. Complete the step in the browser below, then click Resume.
+            </p>
+          </div>
+          <Button
+            size="sm"
+            className="h-7 gap-1 bg-amber-500 text-black hover:bg-amber-500/90"
+            onClick={onResume}
+            disabled={!onResume}
+          >
+            <Play className="h-3 w-3 fill-current" />
+            Resume
+          </Button>
+        </div>
+      )}
 
       {/* Canvas */}
       <div className="relative flex-1 min-h-0 overflow-hidden bg-black">
