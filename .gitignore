@@ -14,6 +14,15 @@ venv/
 .ruff_cache/
 frontend/node_modules/
 frontend/dist/
+frontend/data/
+frontend/data/sessions/
+frontend/data/screenshots/
+data/
+screenshots/
+data/chrome-profile/
 
 
 claude_src_map/
+.superpowers/
+.worktrees/
+data/settings.json

@@ -1,15 +1,21 @@
-"""Core chat logic — manages conversation and streams responses from Ollama."""
+"""Core chat logic — manages conversation and streams responses via LLMProvider."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from openai import AsyncOpenAI
-
-from phanos.config import DEFAULT_SYSTEM_PROMPT, MAX_TOOL_ITERATIONS, MODEL_NAME, OLLAMA_BASE_URL
+from phanos.providers import build_provider
+from phanos.providers.base import ChatChunk  # noqa: F401 — re-exported for callers
+from phanos.settings import Settings, get_settings
+from phanos.config import (
+    DELEGATE_TOOL_DEFINITION,
+    FILESYSTEM_WRITE_KEYWORDS,
+    SUBAGENT_SERVER_MAP,
+    SUBAGENT_SYSTEM_PROMPT,
+)
 
 if TYPE_CHECKING:
     from phanos.mcp_bridge import MCPBridge
@@ -37,17 +43,108 @@ class ToolCall:
 
 
 @dataclass
+class SubAgentStart:
+    """Signals that a sub-agent is starting work."""
+    task: str
+    tools: list[str]
+
+
+@dataclass
+class SubAgentThinking:
+    """A chunk of sub-agent reasoning."""
+    content: str
+
+
+@dataclass
+class SubAgentToolCall:
+    """A tool call made by the sub-agent."""
+    name: str
+    arguments: dict
+    result: str
+
+
+@dataclass
+class SubAgentDone:
+    """Sub-agent finished with a result."""
+    result: str
+
+
+@dataclass
+class SubAgentScreenshot:
+    """A screenshot from the browser sub-agent."""
+    image: str      # URL path to saved screenshot
+    action: str     # what happened
+    thinking: str   # model's evaluation/planning
+    step: int       # step number
+    url: str        # current page URL
+    duration: float = 0.0  # step duration in seconds
+
+
+@dataclass
+class SubAgentBrowserLog:
+    """A real-time log line from the browser sub-agent."""
+    message: str
+    level: str  # "info", "warning", "error"
+
+
+@dataclass
+class SubAgentBrowserFrame:
+    """A live screencast frame from the browser."""
+    data: str       # base64 JPEG
+    timestamp: float
+
+
+@dataclass
+class ApprovalRequest:
+    """Request for user approval before executing a tool."""
+    tool_call_id: str
+    name: str
+    arguments: dict
+
+
+@dataclass
 class StreamDone:
     """Signals the end of a complete response."""
     pass
 
 
-class Chat:
-    """Manages a conversation with a local LLM via Ollama's OpenAI-compatible API."""
+@dataclass
+class UsageInfo:
+    """Token usage information from the model."""
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    context_window: int
 
-    def __init__(self, system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> None:
-        self._client = AsyncOpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
-        self._messages: list[dict] = [{"role": "system", "content": system_prompt}]
+
+# Tool names containing these patterns require approval before execution
+_WRITE_PATTERNS = {
+    "write", "create", "delete", "remove", "move", "rename", "edit", "modify", "mkdir", "copy",
+    "push", "commit", "add", "reset", "checkout", "clone", "init", "fork", "update",
+    "post", "reply", "evaluate",
+}
+
+
+def _is_write_tool(tool_name: str) -> bool:
+    """Check if a tool name suggests a write/destructive operation."""
+    name_lower = tool_name.lower()
+    return any(p in name_lower for p in _WRITE_PATTERNS)
+
+
+class Chat:
+    """Manages a conversation with an LLM via the configured LLMProvider."""
+
+    def __init__(self, system_prompt: str | None = None, settings: Settings | None = None) -> None:
+        self._settings = settings or get_settings()
+        self._provider = build_provider(self._settings.chat, self._settings.api_keys)
+        effective_prompt = system_prompt if system_prompt is not None else self._settings.chat.system_prompt
+        self._messages: list[dict] = [{"role": "system", "content": effective_prompt}]
+        self._browser_running = False  # Guard against multiple simultaneous browser sessions
+
+    def reload_settings(self) -> None:
+        """Re-read live settings and rebuild the provider."""
+        self._settings = get_settings()
+        self._provider = build_provider(self._settings.chat, self._settings.api_keys)
 
     @property
     def messages(self) -> list[dict]:
@@ -58,111 +155,332 @@ class Chat:
         system = self._messages[0]
         self._messages = [system]
 
+    def _get_coordinator_tools(self, mcp_bridge: MCPBridge) -> list[dict]:
+        """Get the tools for the coordinator agent — just delegate + get_current_time."""
+        tools = [DELEGATE_TOOL_DEFINITION]
+        # Add get_current_time directly (trivial, no need for sub-agent)
+        if "get_current_time" in mcp_bridge._tools:
+            _, tool = mcp_bridge._tools["get_current_time"]
+            tools.append({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description or "",
+                    "parameters": tool.inputSchema,
+                },
+            })
+        return tools
+
+    async def run_subagent(
+        self,
+        task: str,
+        tool_categories: list[str],
+        mcp_bridge: MCPBridge,
+        approve_tool: Callable[[ApprovalRequest], Awaitable[bool]] | None = None,
+    ) -> AsyncGenerator[SubAgentThinking | SubAgentToolCall | SubAgentDone, None]:
+        """Run a sub-agent with fresh context. Yields progress events."""
+        subagent = Chat(system_prompt=SUBAGENT_SYSTEM_PROMPT, settings=self._settings)
+
+        # Dynamically discover tools from MCP servers mapped to requested categories
+        tools = []
+        seen: set[str] = set()
+        for cat in tool_categories:
+            for server_name in SUBAGENT_SERVER_MAP.get(cat, []):
+                for tool_name, tool in mcp_bridge.get_tools_by_server(server_name):
+                    if tool_name in seen:
+                        continue
+                    # For read-only filesystem category, skip write tools
+                    if cat == "filesystem" and any(
+                        kw in tool_name.lower() for kw in FILESYSTEM_WRITE_KEYWORDS
+                    ):
+                        continue
+                    seen.add(tool_name)
+                    tools.append({
+                        "type": "function",
+                        "function": {
+                            "name": tool.name,
+                            "description": tool.description or "",
+                            "parameters": tool.inputSchema,
+                        },
+                    })
+
+        subagent._messages.append({"role": "user", "content": task})
+
+        params = {
+            "model": self._settings.chat.model,
+            "temperature": self._settings.chat.temperature,
+            "top_p": self._settings.chat.top_p,
+            "max_tokens": self._settings.chat.max_tokens,
+            "num_ctx": self._settings.chat.num_ctx,
+        }
+
+        for _ in range(self._settings.agent.max_tool_iterations):
+            full_content = ""
+            sa_tool_calls: list[dict] = []
+
+            async for chunk in subagent._provider.stream_chat(
+                messages=subagent._messages,
+                tools=tools if tools else None,
+                **params,
+            ):
+                if chunk.thinking:
+                    yield SubAgentThinking(content=chunk.thinking)
+
+                if chunk.content:
+                    full_content += chunk.content
+
+                if chunk.tool_calls:
+                    sa_tool_calls = chunk.tool_calls
+
+            if sa_tool_calls:
+                # Build assistant message for sub-agent history
+                tc_list = []
+                for tc in sa_tool_calls:
+                    tc_list.append({
+                        "id": tc["id"], "type": "function",
+                        "function": {"name": tc["name"], "arguments": tc.get("arguments", "")},
+                    })
+                subagent._messages.append({"role": "assistant", "content": full_content or None, "tool_calls": tc_list})
+
+                # Execute each tool and yield progress
+                for tc in sa_tool_calls:
+                    args_raw = tc.get("arguments", "")
+                    args = json.loads(args_raw) if isinstance(args_raw, str) and args_raw else (args_raw if isinstance(args_raw, dict) else {})
+
+                    # Check approval for write tools
+                    if approve_tool and _is_write_tool(tc["name"]):
+                        req = ApprovalRequest(tool_call_id=tc["id"], name=tc["name"], arguments=args)
+                        approved = await approve_tool(req)
+                        if not approved:
+                            result = "[Tool call denied by user]"
+                            yield SubAgentToolCall(name=tc["name"], arguments=args, result=result)
+                            subagent._messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
+                            continue
+
+                    result = await mcp_bridge.call_tool(tc["name"], args)
+                    yield SubAgentToolCall(name=tc["name"], arguments=args, result=result)
+                    subagent._messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
+                continue
+
+            # No tool calls — sub-agent is done
+            yield SubAgentDone(result=full_content)
+            return
+
+        yield SubAgentDone(result="[Sub-agent reached max iterations without completing]")
+
+    async def run_browser_subagent(
+        self,
+        task: str,
+    ) -> AsyncGenerator[SubAgentDone, None]:
+        """Deprecated shim — the WS handler now owns browser delegation via
+        PersistentBrowser. Kept so any legacy caller gets a clean no-op."""
+        yield SubAgentDone(result="[browser delegation handled by persistent panel]")
+
     async def send(
         self,
         user_message: str,
         mcp_bridge: MCPBridge | None = None,
         thinking: bool = False,
-    ) -> AsyncGenerator[ThinkingChunk | ContentChunk | ToolCall | StreamDone, None]:
-        """Send a user message and yield thinking chunks, content chunks, tool calls, and done signal.
+        approve_tool: Callable[[ApprovalRequest], Awaitable[bool]] | None = None,
+        image_url: str | None = None,
+    ) -> AsyncGenerator[ThinkingChunk | ContentChunk | ToolCall | SubAgentStart | ApprovalRequest | StreamDone | UsageInfo, None]:
+        """Send a user message and yield chunks. Coordinator delegates to sub-agents."""
+        # Rebuild provider each turn so settings changes take effect without WS reconnect
+        self._settings = get_settings()
+        self._provider = build_provider(self._settings.chat, self._settings.api_keys)
 
-        Always streams. Handles thinking, content, and tool calls in a unified loop.
-        """
-        self._messages.append({"role": "user", "content": user_message})
+        if image_url:
+            # Multimodal message with image
+            self._messages.append({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_message},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ],
+            })
+        else:
+            self._messages.append({"role": "user", "content": user_message})
 
-        tools = mcp_bridge.get_openai_tools() if mcp_bridge and mcp_bridge.has_tools else None
+        # Coordinator gets only delegate + get_current_time (1-2 tools)
+        tools = self._get_coordinator_tools(mcp_bridge) if mcp_bridge and mcp_bridge.has_tools else None
 
-        for _ in range(MAX_TOOL_ITERATIONS):
-            # Build request kwargs
-            kwargs: dict = {
-                "model": MODEL_NAME,
-                "messages": self._messages,
-                "stream": True,
-            }
-            if tools:
-                kwargs["tools"] = tools
-            if thinking:
-                kwargs["extra_body"] = {"reasoning_effort": "high"}
+        params = {
+            "model": self._settings.chat.model,
+            "temperature": self._settings.chat.temperature,
+            "top_p": self._settings.chat.top_p,
+            "max_tokens": self._settings.chat.max_tokens,
+            "num_ctx": self._settings.chat.num_ctx,
+        }
 
-            stream = await self._client.chat.completions.create(**kwargs)
-
-            # Accumulate the full response from the stream
+        for _ in range(self._settings.agent.max_tool_iterations):
             full_thinking = ""
             full_content = ""
-            tool_calls_acc: dict[int, dict] = {}  # index -> {id, name, arguments_str}
+            tool_calls_acc: list[dict] = []
+            usage_acc: dict | None = None
 
-            async for chunk in stream:
-                delta = chunk.choices[0].delta
+            async for chunk in self._provider.stream_chat(
+                messages=self._messages,
+                tools=tools,
+                **params,
+            ):
+                if chunk.thinking:
+                    full_thinking += chunk.thinking
+                    yield ThinkingChunk(content=chunk.thinking)
 
-                # Check for reasoning/thinking tokens (non-standard Ollama field)
-                reasoning = None
-                if hasattr(delta, "model_extra") and delta.model_extra:
-                    reasoning = delta.model_extra.get("reasoning")
+                if chunk.content:
+                    full_content += chunk.content
+                    yield ContentChunk(content=chunk.content)
 
-                if reasoning:
-                    full_thinking += reasoning
-                    yield ThinkingChunk(content=reasoning)
+                # Providers emit tool calls as a complete list in a single chunk
+                if chunk.tool_calls:
+                    tool_calls_acc = chunk.tool_calls
 
-                if delta.content:
-                    full_content += delta.content
-                    yield ContentChunk(content=delta.content)
-
-                # Accumulate tool calls from streaming deltas
-                if delta.tool_calls:
-                    for tc_delta in delta.tool_calls:
-                        idx = tc_delta.index
-                        if idx not in tool_calls_acc:
-                            tool_calls_acc[idx] = {
-                                "id": tc_delta.id or "",
-                                "name": "",
-                                "arguments_str": "",
-                            }
-                        if tc_delta.id:
-                            tool_calls_acc[idx]["id"] = tc_delta.id
-                        if tc_delta.function:
-                            if tc_delta.function.name:
-                                tool_calls_acc[idx]["name"] = tc_delta.function.name
-                            if tc_delta.function.arguments:
-                                tool_calls_acc[idx]["arguments_str"] += tc_delta.function.arguments
-
-            # Stream ended — process accumulated results
+                if chunk.usage:
+                    usage_acc = chunk.usage
 
             if tool_calls_acc and mcp_bridge:
-                # Build assistant message with tool calls for history
                 tc_list = []
-                for idx in sorted(tool_calls_acc.keys()):
-                    tc = tool_calls_acc[idx]
+                for tc in tool_calls_acc:
                     tc_list.append({
                         "id": tc["id"],
                         "type": "function",
-                        "function": {
-                            "name": tc["name"],
-                            "arguments": tc["arguments_str"],
-                        },
+                        "function": {"name": tc["name"], "arguments": tc.get("arguments", "")},
                     })
 
-                assistant_msg: dict = {"role": "assistant", "content": full_content or None, "tool_calls": tc_list}
-                self._messages.append(assistant_msg)
+                self._messages.append({"role": "assistant", "content": full_content or None, "tool_calls": tc_list})
 
-                # Execute each tool call
-                for idx in sorted(tool_calls_acc.keys()):
-                    tc = tool_calls_acc[idx]
-                    args_str = tc["arguments_str"]
-                    args = json.loads(args_str) if args_str else {}
+                # Known delegation categories — if the model hallucinates a direct tool call
+                # with one of these names (e.g. `browser(queries=...)`), rewrite it into a
+                # delegate call so it still works.
+                _known_cats = set(SUBAGENT_SERVER_MAP.keys()) | {"browser"}
+
+                for tc in tool_calls_acc:
+                    args_raw = tc.get("arguments", "")
+                    args = json.loads(args_raw) if isinstance(args_raw, str) and args_raw else (args_raw if isinstance(args_raw, dict) else {})
+
+                    if tc["name"] in _known_cats and tc["name"] != "delegate":
+                        original_cat = tc["name"]
+                        queries = args.get("queries")
+                        task_text = (
+                            args.get("task")
+                            or args.get("query")
+                            or args.get("q")
+                            or (queries[0] if isinstance(queries, list) and queries else "")
+                            or json.dumps(args)
+                        )
+                        args = {"task": task_text, "tools": [original_cat]}
+                        tc = {"id": tc["id"], "name": "delegate"}
+
+                    # Handle delegate tool — spawn sub-agent with streaming progress
+                    if tc["name"] == "delegate":
+                        task_desc = args.get("task", "")
+                        tool_cats = args.get("tools", [])
+                        yield SubAgentStart(task=task_desc, tools=tool_cats)
+
+                        final_result = ""
+
+                        if "browser" in tool_cats:
+                            # Browser sub-agent: DON'T block — yield a marker and let app.py run it in background
+                            yield ToolCall(id=tc["id"], name="delegate_browser", arguments=args, result="[browser session started]")
+                            self._messages.append({
+                                "role": "tool",
+                                "tool_call_id": tc["id"],
+                                "content": "[browser session started — user can continue chatting]",
+                            })
+                            continue
+                        else:
+                            async for progress in self.run_subagent(task_desc, tool_cats, mcp_bridge, approve_tool):
+                                if isinstance(progress, SubAgentDone):
+                                    final_result = progress.result
+                                yield progress
+
+                        yield ToolCall(id=tc["id"], name="delegate", arguments=args, result=final_result)
+                        self._messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": final_result,
+                        })
+                        continue
+
+                    # Handle get_current_time directly (no sub-agent needed)
                     tool_call = ToolCall(id=tc["id"], name=tc["name"], arguments=args)
                     tool_call.result = await mcp_bridge.call_tool(tc["name"], args)
                     yield tool_call
-
                     self._messages.append({
                         "role": "tool",
                         "tool_call_id": tc["id"],
                         "content": tool_call.result,
                     })
 
-                # Continue loop — model will process tool results
                 continue
 
-            # No tool calls — final response complete
+            # No tool calls — final response
             self._messages.append({"role": "assistant", "content": full_content})
             yield StreamDone()
+            if usage_acc:
+                prompt_tokens = usage_acc["prompt_tokens"]
+                completion_tokens = usage_acc["completion_tokens"]
+                total_tokens = usage_acc["total_tokens"]
+            else:
+                # Fallback: estimate from serialised message history when the provider
+                # did not report usage (e.g. some Ollama builds).
+                prompt_tokens = len(str(self._messages)) // 4
+                completion_tokens = len(full_content) // 4
+                total_tokens = prompt_tokens + completion_tokens
+            yield UsageInfo(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                context_window=self._settings.chat.num_ctx,
+            )
             break
+
+    def needs_compaction(self, prompt_tokens: int) -> bool:
+        return prompt_tokens > self._settings.chat.num_ctx * self._settings.agent.compaction_threshold
+
+    async def compact(self) -> tuple[str, int]:
+        """Summarize old messages to free context."""
+        keep_recent = 8
+        system = self._messages[0]
+        if len(self._messages) <= keep_recent + 1:
+            return "", 0
+
+        old_messages = self._messages[1:-keep_recent]
+        recent_messages = self._messages[-keep_recent:]
+        old_text = json.dumps(old_messages)
+        tokens_before = len(old_text) // 4
+
+        def _extract_text(content) -> str:
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                return " ".join(p.get("text", "") for p in content if p.get("type") == "text")
+            return ""
+
+        conversation_text = "\n".join(
+            f"{m.get('role', 'unknown')}: {_extract_text(m.get('content', ''))}"
+            for m in old_messages if m.get("content")
+        )
+
+        summary_messages = [{"role": "user", "content": f"Summarize this conversation concisely in 2-3 paragraphs:\n\n{conversation_text}"}]
+        params = {
+            "model": self._settings.chat.model,
+            "temperature": self._settings.chat.temperature,
+            "top_p": self._settings.chat.top_p,
+            "max_tokens": self._settings.chat.max_tokens,
+            "num_ctx": self._settings.chat.num_ctx,
+        }
+
+        summary_parts: list[str] = []
+        async for chunk in self._provider.stream_chat(
+            messages=summary_messages,
+            tools=None,
+            **params,
+        ):
+            if chunk.content:
+                summary_parts.append(chunk.content)
+
+        summary = "".join(summary_parts)
+        tokens_saved = max(0, tokens_before - len(summary) // 4)
+        self._messages = [system, {"role": "system", "content": f"[Previous conversation summary]\n{summary}"}, *recent_messages]
+        return summary, tokens_saved

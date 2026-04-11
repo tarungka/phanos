@@ -10,6 +10,7 @@ from typing import Any
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_PATH = Path("mcp_servers.json")
@@ -24,8 +25,13 @@ class MCPBridge:
         self._contexts: list[Any] = []  # keep context managers alive
         self._tools: dict[str, tuple[str, types.Tool]] = {}  # tool_name -> (server_name, Tool)
 
-    async def connect(self, config_path: Path = DEFAULT_CONFIG_PATH) -> None:
-        """Read MCP server config and connect to each server."""
+    async def connect(self, config_path: Path = DEFAULT_CONFIG_PATH, enabled: set[str] | None = None) -> None:
+        """Read MCP server config and connect to each server.
+
+        Args:
+            config_path: Path to mcp_servers.json.
+            enabled: If provided, only servers whose names are in this set are connected.
+        """
         if not config_path.exists():
             logger.info("No MCP server config found at %s — running without tools.", config_path)
             return
@@ -33,11 +39,21 @@ class MCPBridge:
         config = json.loads(config_path.read_text())
         servers = config.get("mcpServers", {})
 
+        connected = 0
         for name, server_conf in servers.items():
+            if enabled is not None and name not in enabled:
+                logger.info("MCP: skipping server '%s' (not in enabled list)", name)
+                continue
             try:
                 await self._connect_stdio(name, server_conf)
+                connected += 1
             except Exception:
                 logger.exception("Failed to connect to MCP server '%s'", name)
+
+        logger.info(
+            "MCP: connected %d/%d servers, discovered %d tools",
+            connected, len(servers), len(self._tools),
+        )
 
     async def _connect_stdio(self, name: str, conf: dict) -> None:
         """Connect to a stdio-based MCP server."""
@@ -84,6 +100,19 @@ class MCPBridge:
         """Return names of all available tools."""
         return list(self._tools.keys())
 
+    def get_tools_by_server(self, server_name: str) -> list[tuple[str, types.Tool]]:
+        """Return all tools discovered from a specific MCP server."""
+        return [
+            (name, tool)
+            for name, (srv, tool) in self._tools.items()
+            if srv == server_name
+        ]
+
+    def connected_servers(self) -> set[str]:
+        """Return the set of server names that connected successfully."""
+        return set(self._sessions.keys())
+
+
     async def call_tool(self, name: str, arguments: dict) -> str:
         """Dispatch a tool call to the correct MCP server and return the text result."""
         if name not in self._tools:
@@ -113,6 +142,11 @@ class MCPBridge:
         self._contexts.clear()
         self._sessions.clear()
         self._tools.clear()
+
+    async def reconnect(self, enabled: set[str]) -> None:
+        """Disconnect all servers then reconnect with the given enabled set."""
+        await self.disconnect()
+        await self.connect(enabled=enabled)
 
     @property
     def has_tools(self) -> bool:
