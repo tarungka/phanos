@@ -58,6 +58,13 @@ export function useChat() {
     contextWindow: number;
   } | null>(null);
   const [timelineSummaries, setTimelineSummaries] = useState<Array<{message_id: string; summary: string}>>([]);
+  const [livePanel, setLivePanel] = useState<{
+    sessionId: string;
+    frame: string | null;
+    logs: Array<{ message: string; level: string }>;
+    isBusy: boolean;
+    url?: string;
+  } | null>(null);
 
   const fetchSessions = useCallback(async () => {
     try {
@@ -428,6 +435,64 @@ export function useChat() {
         });
         break;
       }
+
+      case "browser_panel_open": {
+        setLivePanel({
+          sessionId: msg.session_id,
+          frame: msg.last_frame ?? null,
+          logs: [],
+          isBusy: false,
+        });
+        break;
+      }
+      case "browser_panel_frame": {
+        setLivePanel((prev) => prev ? { ...prev, frame: msg.data } : prev);
+        break;
+      }
+      case "browser_panel_step": {
+        setLivePanel((prev) => prev ? {
+          ...prev,
+          url: msg.url || prev.url,
+        } : prev);
+        break;
+      }
+      case "browser_panel_log": {
+        setLivePanel((prev) => prev ? {
+          ...prev,
+          logs: [...prev.logs, { message: msg.message, level: msg.level }].slice(-200),
+        } : prev);
+        break;
+      }
+      case "browser_panel_busy": {
+        setLivePanel((prev) => prev ? { ...prev, isBusy: msg.busy } : prev);
+        break;
+      }
+      case "browser_panel_done": {
+        // Push a historical BrowserCard message into the chat stream
+        const screenshots = msg.steps.map((s) => ({
+          image: s.image,
+          action: s.action,
+          thinking: s.thinking,
+          step: s.step,
+          url: s.url,
+          duration: s.duration,
+        }));
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: nextId(),
+            role: "assistant",
+            content: "",
+            browserScreenshots: screenshots,
+            isBrowsing: false,
+          },
+        ]);
+        break;
+      }
+      case "browser_panel_close": {
+        setLivePanel(null);
+        break;
+      }
     }
   }, [fetchSessions]);
 
@@ -496,6 +561,10 @@ export function useChat() {
     wsRef.current?.sendRaw(event);
   }, []);
 
+  const closeBrowserPanel = useCallback(() => {
+    wsRef.current?.sendRaw({ type: "browser_close" });
+  }, []);
+
   const stopMessage = useCallback(() => {
     wsRef.current?.sendRaw({ type: "stop" });
   }, []);
@@ -530,6 +599,8 @@ export function useChat() {
     pendingApproval,
     respondToApproval,
     sendBrowserInput,
+    livePanel,
+    closeBrowserPanel,
     timelineSummaries,
   };
 }
