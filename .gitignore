@@ -21,3 +21,5 @@ data/chrome-profile/
 
 claude_src_map/
 .superpowers/
+.worktrees/
+data/settings.json
