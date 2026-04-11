@@ -12,7 +12,7 @@ from pathlib import Path
 
 import httpx
 
-from phanos.config import BROWSER_MODEL, OPENAI_API_KEY
+from phanos.settings import get_settings
 from phanos.browser_stream import BrowserStream, BrowserFrame
 
 logger = logging.getLogger(__name__)
@@ -182,7 +182,7 @@ async def _find_chrome_binary() -> str:
 
 _used_ports: set[int] = set()
 
-async def _start_chrome(port: int = 9222) -> tuple[asyncio.subprocess.Process, str]:
+async def _start_chrome(port: int = 9222, headless: bool = True) -> tuple[asyncio.subprocess.Process, str]:
     """Start Chrome with remote debugging and return (process, cdp_url)."""
     # Find a free port
     while port in _used_ports:
@@ -199,15 +199,17 @@ async def _start_chrome(port: int = 9222) -> tuple[asyncio.subprocess.Process, s
 
     _used_ports.add(port)
     chrome_bin = await _find_chrome_binary()
-    logger.info("Starting Chrome: %s on port %d", chrome_bin, port)
+    logger.info("Starting Chrome: %s on port %d (headless=%s)", chrome_bin, port, headless)
 
     # Persistent profile keeps cookies/logins across sessions
     CHROME_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     profile_path = str(CHROME_PROFILE_DIR.resolve())
 
+    headless_flags = ["--headless=new"] if headless else []
+
     proc = await asyncio.create_subprocess_exec(
         chrome_bin,
-        "--headless=new",
+        *headless_flags,
         f"--remote-debugging-port={port}",
         f"--user-data-dir={profile_path}",
         "--no-sandbox",
@@ -256,17 +258,23 @@ async def _get_page_ws_url(cdp_http: str) -> str:
 
 async def run_browser_task(
     task: str,
-    headless: bool = True,
 ) -> AsyncGenerator[BrowserStep | BrowserLog | BrowserLiveFrame | BrowserStreamReady | BrowserDone, None]:
     """Run a browser automation task with live streaming."""
     from browser_use import Agent, Browser, ChatOpenAI
 
-    logger.info("Starting browser task: %s (model: %s)", task[:100], BROWSER_MODEL)
+    s = get_settings()
+    model = s.browser.model
+    api_key = s.api_keys.openai
+    headless = s.browser.headless
+    max_steps = s.browser.max_steps
+    max_actions = s.browser.max_actions_per_step
 
-    if not OPENAI_API_KEY:
-        raise RuntimeError("OPENAI_API_KEY environment variable not set.")
+    logger.info("Starting browser task: %s (model: %s)", task[:100], model)
 
-    llm = ChatOpenAI(model=BROWSER_MODEL, api_key=OPENAI_API_KEY, timeout=60.0)
+    if not api_key:
+        raise RuntimeError("OpenAI API key not set. Configure it in Settings → API Keys.")
+
+    llm = ChatOpenAI(model=model, api_key=api_key, timeout=60.0)
 
     # Start Chrome externally so we can attach both browser-use AND our screencast
     chrome_port = 9222
@@ -278,7 +286,7 @@ async def run_browser_task(
 
     try:
         # Start Chrome
-        chrome_proc, cdp_http = await _start_chrome(chrome_port)
+        chrome_proc, cdp_http = await _start_chrome(chrome_port, headless=headless)
 
         # Get the page WebSocket URL for our screencast
         page_ws_url = await _get_page_ws_url(cdp_http)
@@ -308,7 +316,7 @@ async def run_browser_task(
             llm=llm,
             browser=browser,
             use_vision=True,
-            max_actions_per_step=4,
+            max_actions_per_step=max_actions,
             extend_system_message=(
                 "IMPORTANT RULES:\n"
                 "1. Do EXACTLY what the task asks — nothing more, nothing less.\n"
@@ -368,7 +376,7 @@ async def run_browser_task(
         # Run agent in background
         async def run_agent():
             try:
-                history = await agent.run(max_steps=25, on_step_end=on_step_end)
+                history = await agent.run(max_steps=max_steps, on_step_end=on_step_end)
                 result = history.final_result() if history else "Browser task completed"
                 await event_queue.put(BrowserDone(result=result or "Browser task completed"))
             except Exception as e:
