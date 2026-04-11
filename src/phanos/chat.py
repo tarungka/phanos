@@ -433,8 +433,10 @@ class Chat:
                     args_raw = tc.get("arguments", "")
                     args = json.loads(args_raw) if isinstance(args_raw, str) and args_raw else (args_raw if isinstance(args_raw, dict) else {})
 
+                    rewritten_note = ""
                     if tc["name"] in _known_cats and tc["name"] != "delegate":
                         original_cat = tc["name"]
+                        original_args_preview = summarize(args, max_chars=200)
                         queries = args.get("queries")
                         task_text = (
                             args.get("task")
@@ -447,6 +449,15 @@ class Chat:
                         logger.warning(
                             "send: rewriting hallucinated category-as-tool call %r → delegate(task=%r, tools=[%r])",
                             original_cat, task_text[:200], original_cat,
+                        )
+                        rewritten_note = (
+                            f"[note: your last tool call used the name {original_cat!r} with arguments "
+                            f"{original_args_preview}, which is not a valid tool. "
+                            f"Always call `delegate` with arguments "
+                            f"{{\"task\": \"...\", \"tools\": [\"{original_cat}\"]}}. "
+                            f"I routed your call through delegate automatically — "
+                            f"the task I inferred was: {task_text!r}. "
+                            f"Going forward, use delegate directly.]\n\n"
                         )
                         args = {"task": task_text, "tools": [original_cat]}
                         tc = {"id": tc["id"], "name": "delegate"}
@@ -464,10 +475,13 @@ class Chat:
                             # Browser sub-agent: DON'T block — yield a marker and let app.py run it in background
                             logger.info("send: browser delegation — handing off to WS handler")
                             yield ToolCall(id=tc["id"], name="delegate_browser", arguments=args, result="[browser session started]")
+                            tool_content = "[browser session started — user can continue chatting]"
+                            if rewritten_note:
+                                tool_content = rewritten_note + tool_content
                             self._messages.append({
                                 "role": "tool",
                                 "tool_call_id": tc["id"],
-                                "content": "[browser session started — user can continue chatting]",
+                                "content": tool_content,
                             })
                             continue
                         else:
@@ -477,11 +491,12 @@ class Chat:
                                 yield progress
                         logger.info("send: delegate finished, result_len=%d", len(final_result))
 
-                        yield ToolCall(id=tc["id"], name="delegate", arguments=args, result=final_result)
+                        effective_result = (rewritten_note + final_result) if rewritten_note else final_result
+                        yield ToolCall(id=tc["id"], name="delegate", arguments=args, result=effective_result)
                         self._messages.append({
                             "role": "tool",
                             "tool_call_id": tc["id"],
-                            "content": final_result,
+                            "content": effective_result,
                         })
                         continue
 
