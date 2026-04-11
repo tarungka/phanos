@@ -21,3 +21,6 @@ phanos = "phanos.cli:run"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
