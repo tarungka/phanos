@@ -344,6 +344,7 @@ class Chat:
             full_thinking = ""
             full_content = ""
             tool_calls_acc: list[dict] = []
+            usage_acc: dict | None = None
 
             async for chunk in self._provider.stream_chat(
                 messages=self._messages,
@@ -358,8 +359,12 @@ class Chat:
                     full_content += chunk.content
                     yield ContentChunk(content=chunk.content)
 
+                # Providers emit tool calls as a complete list in a single chunk
                 if chunk.tool_calls:
                     tool_calls_acc = chunk.tool_calls
+
+                if chunk.usage:
+                    usage_acc = chunk.usage
 
             if tool_calls_acc and mcp_bridge:
                 tc_list = []
@@ -422,10 +427,20 @@ class Chat:
             # No tool calls — final response
             self._messages.append({"role": "assistant", "content": full_content})
             yield StreamDone()
+            if usage_acc:
+                prompt_tokens = usage_acc["prompt_tokens"]
+                completion_tokens = usage_acc["completion_tokens"]
+                total_tokens = usage_acc["total_tokens"]
+            else:
+                # Fallback: estimate from serialised message history when the provider
+                # did not report usage (e.g. some Ollama builds).
+                prompt_tokens = len(str(self._messages)) // 4
+                completion_tokens = len(full_content) // 4
+                total_tokens = prompt_tokens + completion_tokens
             yield UsageInfo(
-                prompt_tokens=0,
-                completion_tokens=0,
-                total_tokens=0,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
                 context_window=self._settings.chat.num_ctx,
             )
             break

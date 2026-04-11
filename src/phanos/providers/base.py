@@ -14,6 +14,7 @@ class ChatChunk:
     thinking: str = ""
     tool_calls: list[dict] | None = None
     finish_reason: str | None = None
+    usage: dict | None = None  # {"prompt_tokens": int, "completion_tokens": int, "total_tokens": int}
 
 
 class LLMProvider(Protocol):

@@ -31,6 +31,7 @@ class OpenAICompatProvider:
             "model": params.get("model"),
             "messages": messages,
             "stream": True,
+            "stream_options": {"include_usage": True},
             "temperature": params.get("temperature", 0.7),
             "top_p": params.get("top_p", 1.0),
         }
@@ -45,8 +46,16 @@ class OpenAICompatProvider:
 
         pending_tool_calls: dict[int, dict] = {}
         async for chunk in stream:
+            # Usage-only frame (no choices) — emitted as the final chunk when include_usage=True
             if not chunk.choices:
+                if chunk.usage is not None:
+                    yield ChatChunk(usage={
+                        "prompt_tokens": chunk.usage.prompt_tokens,
+                        "completion_tokens": chunk.usage.completion_tokens,
+                        "total_tokens": chunk.usage.total_tokens,
+                    })
                 continue
+
             delta = chunk.choices[0].delta
             finish = chunk.choices[0].finish_reason
 

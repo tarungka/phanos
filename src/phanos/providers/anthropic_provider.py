@@ -146,5 +146,16 @@ class AnthropicProvider:
                     if current_tool is not None:
                         yield ChatChunk(tool_calls=[current_tool])
                         current_tool = None
+                elif etype == "message_delta":
+                    # Usage is reported on the message_delta event
+                    usage = getattr(event, "usage", None)
+                    if usage is not None:
+                        input_tokens = getattr(usage, "input_tokens", 0) or 0
+                        output_tokens = getattr(usage, "output_tokens", 0) or 0
+                        yield ChatChunk(usage={
+                            "prompt_tokens": input_tokens,
+                            "completion_tokens": output_tokens,
+                            "total_tokens": input_tokens + output_tokens,
+                        })
                 elif etype == "message_stop":
                     yield ChatChunk(finish_reason="stop")

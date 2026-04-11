@@ -114,4 +114,14 @@ class GeminiProvider:
                                 "name": fc.name,
                                 "arguments": json.dumps(dict(fc.args or {})),
                             }])
+            # usage_metadata appears on the final chunk
+            usage_meta = getattr(event, "usage_metadata", None)
+            if usage_meta is not None:
+                prompt_tokens = getattr(usage_meta, "prompt_token_count", 0) or 0
+                completion_tokens = getattr(usage_meta, "candidates_token_count", 0) or 0
+                yield ChatChunk(usage={
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                })
         yield ChatChunk(finish_reason="stop")
