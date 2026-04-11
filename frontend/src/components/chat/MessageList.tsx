@@ -16,13 +16,17 @@ export function MessageList({ messages, searchQuery, highlightMessageId, onSend,
   const highlightRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
-  const isNearBottomRef = useRef(true);
+  // True when the user wants the view pinned to the bottom. Once they scroll
+  // away (wheel up, touch drag, PageUp, etc.) this flips false and stays false
+  // until they manually scroll back to the bottom.
+  const stickToBottomRef = useRef(true);
 
-  // Only auto-scroll if user is near the bottom (not scrolled up)
+  // Pin to bottom on content change — but instantly, not with smooth animation
+  // which would fight the user's scroll attempts during streaming.
   useEffect(() => {
-    if (isNearBottomRef.current) {
-      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
+    if (!stickToBottomRef.current) return;
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
   }, [messages]);
 
   useEffect(() => {
@@ -31,11 +35,42 @@ export function MessageList({ messages, searchQuery, highlightMessageId, onSend,
     }
   }, [highlightMessageId]);
 
+  // Any upward user intent unpins the view. We listen on wheel/touch/key so we
+  // see intent before the scrollTop actually moves (which avoids races with the
+  // programmatic auto-scroll).
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY < 0) stickToBottomRef.current = false;
+    };
+    let touchStartY = 0;
+    const onTouchStart = (e: TouchEvent) => { touchStartY = e.touches[0]?.clientY ?? 0; };
+    const onTouchMove = (e: TouchEvent) => {
+      const y = e.touches[0]?.clientY ?? 0;
+      if (y > touchStartY + 5) stickToBottomRef.current = false;
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (["ArrowUp", "PageUp", "Home"].includes(e.key)) stickToBottomRef.current = false;
+    };
+    el.addEventListener("wheel", onWheel, { passive: true });
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: true });
+    el.addEventListener("keydown", onKey);
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("keydown", onKey);
+    };
+  }, []);
+
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    isNearBottomRef.current = distFromBottom < 150;
+    // Manually scrolling back to the bottom re-arms auto-pin
+    if (distFromBottom < 20) stickToBottomRef.current = true;
     setShowScrollBtn(distFromBottom > 200);
   };
 
@@ -87,7 +122,11 @@ export function MessageList({ messages, searchQuery, highlightMessageId, onSend,
       </div>
       {showScrollBtn && (
         <button
-          onClick={() => { isNearBottomRef.current = true; bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }}
+          onClick={() => {
+            stickToBottomRef.current = true;
+            const el = scrollRef.current;
+            if (el) el.scrollTop = el.scrollHeight;
+          }}
           className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-full border bg-background/80 backdrop-blur-sm px-3 py-1.5 text-xs text-muted-foreground shadow-lg animate-scroll-btn-in hover:text-foreground transition-colors"
         >
           <ArrowDown className="h-3 w-3" />

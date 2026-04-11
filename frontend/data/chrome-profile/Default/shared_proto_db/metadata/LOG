@@ -1,2 +1,3 @@
-2026/04/11-17:41:51.316 2ca3a Creating DB /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/shared_proto_db/metadata since it was missing.
-2026/04/11-17:41:51.903 2ca3a Reusing MANIFEST /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/shared_proto_db/metadata/MANIFEST-000001
+2026/04/11-17:58:58.695 430cb Reusing MANIFEST /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/shared_proto_db/metadata/MANIFEST-000001
+2026/04/11-17:58:58.695 430cb Recovering log #3
+2026/04/11-17:58:58.912 430cb Reusing old log /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/shared_proto_db/metadata/000003.log 

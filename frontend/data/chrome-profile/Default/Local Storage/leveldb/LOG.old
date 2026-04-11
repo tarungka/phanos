@@ -1,0 +1,5 @@
+2026/04/11-17:41:51.226 2ca3f Creating DB /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/Local Storage/leveldb since it was missing.
+2026/04/11-17:41:51.831 2ca3f Reusing MANIFEST /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/Local Storage/leveldb/MANIFEST-000001
+2026/04/11-17:42:51.833 2ca41 Level-0 table #5: started
+2026/04/11-17:42:51.926 2ca41 Level-0 table #5: 25009 bytes OK
+2026/04/11-17:42:51.958 2ca41 Delete type=0 #3

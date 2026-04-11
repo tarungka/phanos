@@ -1,2 +1,3 @@
-2026/04/11-17:41:54.270 2c9ef Creating DB /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/GCM Store since it was missing.
-2026/04/11-17:41:54.468 2c9ef Reusing MANIFEST /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/GCM Store/MANIFEST-000001
+2026/04/11-17:59:05.306 4303f Reusing MANIFEST /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/GCM Store/MANIFEST-000001
+2026/04/11-17:59:05.307 4303f Recovering log #3
+2026/04/11-17:59:05.317 4303f Reusing old log /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/GCM Store/000003.log 

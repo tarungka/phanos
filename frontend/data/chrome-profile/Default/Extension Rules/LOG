@@ -1,2 +1,3 @@
-2026/04/11-17:41:51.223 2c9fa Creating DB /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/Extension Rules since it was missing.
-2026/04/11-17:41:51.830 2c9fa Reusing MANIFEST /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/Extension Rules/MANIFEST-000001
+2026/04/11-17:58:58.588 430c5 Reusing MANIFEST /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/Extension Rules/MANIFEST-000001
+2026/04/11-17:58:58.589 430c5 Recovering log #3
+2026/04/11-17:58:58.589 430c5 Reusing old log /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/Extension Rules/000003.log 

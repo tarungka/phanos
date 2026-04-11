@@ -1,2 +1,3 @@
-2026/04/11-17:41:51.175 2c9ef Creating DB /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/Sync Data/LevelDB since it was missing.
-2026/04/11-17:41:51.667 2c9ef Reusing MANIFEST /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/Sync Data/LevelDB/MANIFEST-000001
+2026/04/11-17:58:58.569 43041 Reusing MANIFEST /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/Sync Data/LevelDB/MANIFEST-000001
+2026/04/11-17:58:58.570 43041 Recovering log #3
+2026/04/11-17:58:58.588 43041 Reusing old log /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/Sync Data/LevelDB/000003.log 

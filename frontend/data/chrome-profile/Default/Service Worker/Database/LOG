@@ -1,2 +1,3 @@
-2026/04/11-17:41:52.297 2c9f0 Creating DB /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/Service Worker/Database since it was missing.
-2026/04/11-17:41:52.574 2c9f0 Reusing MANIFEST /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/Service Worker/Database/MANIFEST-000001
+2026/04/11-17:58:58.661 43048 Reusing MANIFEST /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/Service Worker/Database/MANIFEST-000001
+2026/04/11-17:58:58.661 43048 Recovering log #3
+2026/04/11-17:58:58.705 43048 Reusing old log /mnt/md0/github/phanos/frontend/data/chrome-profile/Default/Service Worker/Database/000003.log 
