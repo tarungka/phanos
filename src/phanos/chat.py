@@ -139,7 +139,6 @@ class Chat:
         self._provider = build_provider(self._settings.chat, self._settings.api_keys)
         effective_prompt = system_prompt if system_prompt is not None else self._settings.chat.system_prompt
         self._messages: list[dict] = [{"role": "system", "content": effective_prompt}]
-        self.active_browser_stream = None  # Set by run_browser_subagent for input forwarding
         self._browser_running = False  # Guard against multiple simultaneous browser sessions
 
     def reload_settings(self) -> None:
@@ -272,41 +271,10 @@ class Chat:
     async def run_browser_subagent(
         self,
         task: str,
-    ) -> AsyncGenerator[SubAgentScreenshot | SubAgentBrowserLog | SubAgentBrowserFrame | SubAgentDone, None]:
-        """Run a browser automation sub-agent with live streaming."""
-        if self._browser_running:
-            yield SubAgentDone(result="A browser session is already running. Please wait for it to finish.")
-            return
-
-        self._browser_running = True
-        try:
-            from phanos.browser_agent import (
-                run_browser_task, BrowserStep, BrowserLog,
-                BrowserLiveFrame, BrowserStreamReady, BrowserDone,
-            )
-
-            async for event in run_browser_task(task=task):
-                if isinstance(event, BrowserStreamReady):
-                    self.active_browser_stream = event.stream
-                elif isinstance(event, BrowserLiveFrame):
-                    yield SubAgentBrowserFrame(data=event.data, timestamp=event.timestamp)
-                elif isinstance(event, BrowserStep):
-                    yield SubAgentScreenshot(
-                        image=event.screenshot,
-                        action=event.action,
-                        thinking=event.thinking,
-                        step=event.step,
-                        url=event.url,
-                        duration=event.duration,
-                    )
-                elif isinstance(event, BrowserLog):
-                    yield SubAgentBrowserLog(message=event.message, level=event.level)
-                elif isinstance(event, BrowserDone):
-                    self.active_browser_stream = None
-                    yield SubAgentDone(result=event.result)
-        finally:
-            self._browser_running = False
-            self.active_browser_stream = None
+    ) -> AsyncGenerator[SubAgentDone, None]:
+        """Deprecated shim — the WS handler now owns browser delegation via
+        PersistentBrowser. Kept so any legacy caller gets a clean no-op."""
+        yield SubAgentDone(result="[browser delegation handled by persistent panel]")
 
     async def send(
         self,
