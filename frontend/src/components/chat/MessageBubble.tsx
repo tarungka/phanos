@@ -126,10 +126,10 @@ export function MessageBubble({ message, searchQuery, isHighlighted, onBrowserIn
       {message.content && (
         <div className={cn("flex items-end gap-3", isUser ? "flex-row-reverse" : "flex-row")}>
           <Avatar role={isUser ? "user" : "assistant"} />
-          <div className="relative">
+          <div className="relative max-w-[75%] min-w-0">
             <div
               className={cn(
-                "max-w-[75%] rounded-2xl px-4 py-3 text-sm leading-relaxed",
+                "rounded-2xl px-4 py-3 text-sm leading-relaxed",
                 isUser
                   ? "bg-brand text-brand-foreground rounded-br-md"
                   : "bg-card border border-border/50 shadow-sm dark:shadow-none rounded-bl-md"
