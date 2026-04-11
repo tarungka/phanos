@@ -79,8 +79,8 @@ async def api_post_settings(patch: dict):
         for k, v in patch["api_keys"].items():
             if k == "ollama_url" and isinstance(v, str):
                 target.ollama_url = v
-            elif k in ("openai", "anthropic", "gemini") and isinstance(v, str) and v:
-                setattr(target, k, v)
+            elif k in ("openai", "anthropic", "gemini") and isinstance(v, str):
+                setattr(target, k, v)  # empty string clears the key
     for section in ("chat", "agent", "browser", "mcp"):
         data = patch.get(section)
         if not isinstance(data, dict):

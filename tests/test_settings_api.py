@@ -45,3 +45,13 @@ def test_masked_key_dict_ignored():
     client.post("/api/settings", json={"api_keys": {"openai": {"set": True, "preview": "sk-•••"}}})
     from phanos.settings import get_settings
     assert get_settings().api_keys.openai == "sk-original"
+
+
+def test_empty_key_string_clears():
+    s = Settings()
+    s.api_keys.openai = "sk-original"
+    set_global(s)
+    client = TestClient(app)
+    client.post("/api/settings", json={"api_keys": {"openai": ""}})
+    from phanos.settings import get_settings
+    assert get_settings().api_keys.openai == ""
