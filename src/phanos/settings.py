@@ -109,6 +109,23 @@ def _merge_section(target: Any, data: dict) -> None:
             setattr(target, key, value)
 
 
+def _merge_api_keys(target: ApiKeys, data: dict) -> None:
+    """Merge api_keys with empty-string-falls-back-to-default semantics.
+
+    A blank string in settings.json means "user hasn't configured this", not
+    "user explicitly cleared it" — we still want the env-var default (set in
+    the dataclass field default_factory) to win in that case.
+    """
+    for key, value in data.items():
+        if not hasattr(target, key):
+            continue
+        # Only override the env-var default when settings.json gives us a
+        # non-empty value. Empty strings are treated as "use the default".
+        if isinstance(value, str) and value == "" and getattr(target, key, ""):
+            continue
+        setattr(target, key, value)
+
+
 def load_settings(path: Path = DEFAULT_SETTINGS_PATH) -> Settings:
     s = Settings()
     if not path.exists():
@@ -119,10 +136,13 @@ def load_settings(path: Path = DEFAULT_SETTINGS_PATH) -> Settings:
         logger.warning("Invalid settings.json — falling back to defaults")
         return s
 
-    for section_name in ("chat", "agent", "browser", "mcp", "api_keys"):
+    for section_name in ("chat", "agent", "browser", "mcp"):
         section_data = raw.get(section_name)
         if isinstance(section_data, dict):
             _merge_section(getattr(s, section_name), section_data)
+    api_keys_data = raw.get("api_keys")
+    if isinstance(api_keys_data, dict):
+        _merge_api_keys(s.api_keys, api_keys_data)
     if "active_preset" in raw:
         s.active_preset = raw["active_preset"]
     return s
