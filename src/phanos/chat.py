@@ -189,11 +189,16 @@ class Chat:
             return ""
         return ""
 
-    def _get_coordinator_tools(self, mcp_bridge: MCPBridge) -> list[dict]:
-        """Get the tools for the coordinator agent — just delegate + get_current_time."""
+    def _get_coordinator_tools(self, mcp_bridge: MCPBridge | None) -> list[dict]:
+        """Get the tools for the coordinator agent.
+
+        `delegate` is ALWAYS exposed — it's a synthetic tool that doesn't depend
+        on MCP servers being connected, since sub-agents handle the real work.
+        `get_current_time` is opportunistically added when the time MCP server
+        is available.
+        """
         tools = [DELEGATE_TOOL_DEFINITION]
-        # Add get_current_time directly (trivial, no need for sub-agent)
-        if "get_current_time" in mcp_bridge._tools:
+        if mcp_bridge is not None and "get_current_time" in mcp_bridge._tools:
             _, tool = mcp_bridge._tools["get_current_time"]
             tools.append({
                 "type": "function",
@@ -358,8 +363,9 @@ class Chat:
         else:
             self._messages.append({"role": "user", "content": user_message})
 
-        # Coordinator gets only delegate + get_current_time (1-2 tools)
-        tools = self._get_coordinator_tools(mcp_bridge) if mcp_bridge and mcp_bridge.has_tools else None
+        # Coordinator always gets `delegate` (synthetic, no MCP dependency)
+        # plus `get_current_time` if the time server is connected.
+        tools = self._get_coordinator_tools(mcp_bridge)
 
         params = {
             "model": self._settings.chat.model,

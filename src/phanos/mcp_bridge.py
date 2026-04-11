@@ -13,7 +13,10 @@ from mcp.client.stdio import stdio_client
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CONFIG_PATH = Path("mcp_servers.json")
+# Anchored to the project root so the bridge finds the config no matter where
+# the server was launched from (frontend/ vs project root, etc).
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "mcp_servers.json"
 
 
 class MCPBridge:
