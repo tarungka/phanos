@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -21,13 +22,14 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 
 from phanos.chat import (
-    ApprovalRequest, Chat, ContentChunk, StreamDone, SubAgentBrowserFrame,
-    SubAgentBrowserLog, SubAgentDone, SubAgentScreenshot, SubAgentStart,
-    SubAgentThinking, SubAgentToolCall, ThinkingChunk, ToolCall, UsageInfo,
+    ApprovalRequest, Chat, ContentChunk, StreamDone, SubAgentDone,
+    SubAgentScreenshot, SubAgentStart, SubAgentThinking, SubAgentToolCall,
+    ThinkingChunk, ToolCall, UsageInfo,
 )
 from phanos.mcp_bridge import MCPBridge
 from phanos import sessions
 from phanos.settings import get_settings, save_settings, set_global
+from phanos.browser_agent import PersistentBrowser, BrowserBusyError, BrowserStep, BrowserLog, BrowserDone
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent.parent / "frontend" / "dist"
 LEGACY_STATIC = Path(__file__).parent / "static"
@@ -292,6 +294,46 @@ async def chat_ws(ws: WebSocket):
 
     # Queue for chat messages (non-browser-input)
     incoming: asyncio.Queue[dict | None] = asyncio.Queue()
+
+    # Per-session persistent browsers. Kept alive across chat-to-chat navigation
+    # within the SPA; torn down in the WS finally block on tab close.
+    browsers: dict[str, PersistentBrowser] = {}
+    # Session currently shown to the user — used for browser-input routing
+    current_session_id: dict[str, str | None] = {"id": None}
+    # Frame-forwarder tasks, one per PersistentBrowser
+    frame_forwarders: dict[str, asyncio.Task] = {}
+
+    async def _forward_frames(pb: PersistentBrowser):
+        """Forward frames from a PersistentBrowser's queue to the WS, but only
+        when the panel's session is the currently-visible one."""
+        while True:
+            frame = await pb.frame_queue.get()
+            if frame is None:
+                break
+            if current_session_id["id"] != pb.session_id:
+                continue  # user is viewing a different chat — don't send
+            try:
+                await ws.send_text(json.dumps({
+                    "type": "browser_panel_frame",
+                    "data": frame.data,
+                    "timestamp": frame.timestamp,
+                }))
+            except Exception:
+                break
+
+    async def _ensure_browser(session_id: str) -> PersistentBrowser:
+        pb = browsers.get(session_id)
+        if pb is None:
+            pb = await PersistentBrowser.create(session_id)
+            browsers[session_id] = pb
+            frame_forwarders[session_id] = asyncio.create_task(_forward_frames(pb))
+        await ws.send_text(json.dumps({
+            "type": "browser_panel_open",
+            "session_id": session_id,
+            "last_frame": pb._last_frame.data if pb._last_frame else None,
+        }))
+        return pb
+
     # Event for approval responses
     approval_event = asyncio.Event()
     approval_result: dict = {"approved": False}
@@ -315,7 +357,9 @@ async def chat_ws(ws: WebSocket):
 
                 # Browser input: forward directly to BrowserStream (low latency)
                 if msg_type in ("browser_click", "browser_type", "browser_key", "browser_scroll", "browser_mouse_move"):
-                    stream = chat.active_browser_stream
+                    sid = current_session_id["id"]
+                    pb = browsers.get(sid) if sid else None
+                    stream = pb.stream if pb else None
                     if stream:
                         try:
                             if msg_type == "browser_click":
@@ -377,6 +421,7 @@ async def chat_ws(ws: WebSocket):
                 session = sessions.load_session(session_id)
                 if session:
                     current_session = session
+                    current_session_id["id"] = session.meta.id
                     chat = Chat()
                     chat._messages = list(session.messages)
                     await ws.send_text(json.dumps({
@@ -384,16 +429,41 @@ async def chat_ws(ws: WebSocket):
                         "session_id": session.meta.id,
                         "messages": session.messages,
                     }))
+                    # Surface panel state for this session
+                    pb = browsers.get(session.meta.id)
+                    if pb is not None:
+                        await ws.send_text(json.dumps({
+                            "type": "browser_panel_open",
+                            "session_id": session.meta.id,
+                            "last_frame": pb._last_frame.data if pb._last_frame else None,
+                        }))
+                    else:
+                        await ws.send_text(json.dumps({"type": "browser_panel_close"}))
                 continue
 
             # Handle new session creation
             if msg.get("type") == "new_session":
                 current_session = sessions.create_session(msg.get("title", "New conversation"))
+                current_session_id["id"] = current_session.meta.id
                 chat = Chat()
                 await ws.send_text(json.dumps({
                     "type": "session_created",
                     "session_id": current_session.meta.id,
                 }))
+                await ws.send_text(json.dumps({"type": "browser_panel_close"}))
+                continue
+
+            if msg.get("type") == "browser_close":
+                sid = current_session_id["id"]
+                if sid and sid in browsers:
+                    task = frame_forwarders.pop(sid, None)
+                    if task:
+                        task.cancel()
+                    try:
+                        await browsers.pop(sid).close()
+                    except Exception:
+                        pass
+                    await ws.send_text(json.dumps({"type": "browser_panel_close"}))
                 continue
 
             user_message = msg.get("message", "")
@@ -463,18 +533,6 @@ async def chat_ws(ws: WebSocket):
                             "url": item.url,
                             "duration": item.duration,
                         }))
-                    elif isinstance(item, SubAgentBrowserFrame):
-                        await ws.send_text(json.dumps({
-                            "type": "browser_frame",
-                            "data": item.data,
-                            "timestamp": item.timestamp,
-                        }))
-                    elif isinstance(item, SubAgentBrowserLog):
-                        await ws.send_text(json.dumps({
-                            "type": "subagent_browser_log",
-                            "message": item.message,
-                            "level": item.level,
-                        }))
                     elif isinstance(item, SubAgentDone):
                         await ws.send_text(json.dumps({
                             "type": "subagent_done",
@@ -488,46 +546,67 @@ async def chat_ws(ws: WebSocket):
                             task_desc = item.arguments.get("task", "")
                             browser_tool_call_id = item.id
 
-                            async def run_browser_bg(task: str, tool_call_id: str):
+                            async def run_browser_bg(task: str, tool_call_id: str, session_id: str):
+                                steps_captured: list[dict] = []
                                 try:
-                                    async for progress in chat.run_browser_subagent(task):
-                                        if isinstance(progress, SubAgentScreenshot):
+                                    pb = await _ensure_browser(session_id)
+                                    await ws.send_text(json.dumps({
+                                        "type": "browser_panel_busy",
+                                        "busy": True,
+                                    }))
+                                    final_result = ""
+                                    async for progress in pb.run_agent(task):
+                                        if isinstance(progress, BrowserStep):
+                                            steps_captured.append({
+                                                "image": progress.screenshot,
+                                                "action": progress.action,
+                                                "thinking": progress.thinking,
+                                                "step": progress.step,
+                                                "url": progress.url,
+                                                "duration": progress.duration,
+                                            })
                                             await ws.send_text(json.dumps({
-                                                "type": "subagent_screenshot",
-                                                "image": progress.image,
+                                                "type": "browser_panel_step",
+                                                "image": progress.screenshot,
                                                 "action": progress.action,
                                                 "thinking": progress.thinking,
                                                 "step": progress.step,
                                                 "url": progress.url,
                                                 "duration": progress.duration,
                                             }))
-                                        elif isinstance(progress, SubAgentBrowserFrame):
+                                        elif isinstance(progress, BrowserLog):
                                             await ws.send_text(json.dumps({
-                                                "type": "browser_frame",
-                                                "data": progress.data,
-                                                "timestamp": progress.timestamp,
-                                            }))
-                                        elif isinstance(progress, SubAgentBrowserLog):
-                                            await ws.send_text(json.dumps({
-                                                "type": "subagent_browser_log",
+                                                "type": "browser_panel_log",
                                                 "message": progress.message,
                                                 "level": progress.level,
                                             }))
-                                        elif isinstance(progress, SubAgentDone):
-                                            # Inject browser result back into chat history
-                                            # so the coordinator has real data for follow-up questions
-                                            for m in chat.messages:
-                                                if m.get("role") == "tool" and m.get("tool_call_id") == tool_call_id:
-                                                    m["content"] = f"[Browser result]: {progress.result}"
-                                                    break
-                                            await ws.send_text(json.dumps({
-                                                "type": "subagent_done",
-                                                "result": progress.result[:2000],
-                                            }))
-                                            # Persist updated result to session
-                                            if current_session:
-                                                current_session.messages = list(chat.messages)
-                                                sessions.save_session(current_session)
+                                        elif isinstance(progress, BrowserDone):
+                                            final_result = progress.result
+
+                                    # Inject result into chat history for follow-ups
+                                    for m in chat.messages:
+                                        if m.get("role") == "tool" and m.get("tool_call_id") == tool_call_id:
+                                            m["content"] = f"[Browser result]: {final_result}"
+                                            break
+
+                                    await ws.send_text(json.dumps({
+                                        "type": "browser_panel_busy",
+                                        "busy": False,
+                                    }))
+                                    await ws.send_text(json.dumps({
+                                        "type": "browser_panel_done",
+                                        "result": final_result[:2000],
+                                        "steps": steps_captured,
+                                    }))
+
+                                    if current_session:
+                                        current_session.messages = list(chat.messages)
+                                        sessions.save_session(current_session)
+                                except BrowserBusyError as e:
+                                    await ws.send_text(json.dumps({
+                                        "type": "error",
+                                        "content": str(e),
+                                    }))
                                 except Exception as e:
                                     logger.exception("Background browser agent error")
                                     await ws.send_text(json.dumps({
@@ -535,7 +614,8 @@ async def chat_ws(ws: WebSocket):
                                         "content": f"Browser agent error: {e}",
                                     }))
 
-                            asyncio.create_task(run_browser_bg(task_desc, browser_tool_call_id))
+                            session_id = current_session.meta.id if current_session else f"transient-{uuid.uuid4().hex[:8]}"
+                            asyncio.create_task(run_browser_bg(task_desc, browser_tool_call_id, session_id))
                             # Send the start signal but DON'T block
                             await ws.send_text(json.dumps({
                                 "type": "tool_call",
@@ -601,6 +681,15 @@ async def chat_ws(ws: WebSocket):
             current_session.messages = list(chat.messages)
             sessions.save_session(current_session)
     finally:
+        for sid, pb in list(browsers.items()):
+            task = frame_forwarders.pop(sid, None)
+            if task:
+                task.cancel()
+            try:
+                await pb.close()
+            except Exception:
+                pass
+        browsers.clear()
         receiver_task.cancel()
         try:
             await receiver_task

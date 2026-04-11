@@ -1,8 +1,7 @@
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect } from "react";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Globe, ChevronLeft, ChevronRight, Loader2, Brain, Terminal, Mouse, MonitorPlay } from "lucide-react";
+import { Globe, ChevronLeft, ChevronRight, Loader2, Brain, Terminal, MonitorPlay } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 type Screenshot = {
@@ -18,36 +17,13 @@ type Props = {
   screenshots: Screenshot[];
   isBrowsing: boolean;
   logs?: Array<{ message: string; level: string }>;
-  liveFrame?: string;
-  onBrowserInput?: (event: Record<string, unknown>) => void;
 };
 
-export function BrowserCard({ screenshots, isBrowsing, logs, liveFrame, onBrowserInput }: Props) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+export function BrowserCard({ screenshots, isBrowsing, logs }: Props) {
   const logEndRef = useRef<HTMLDivElement>(null);
-  const [userControl, setUserControl] = useState(false);
   const [showLogs, setShowLogs] = useState(true);
   const [showThinking, setShowThinking] = useState(false);
   const [viewIndex, setViewIndex] = useState(-1);
-
-  const BROWSER_WIDTH = 1280;
-  const BROWSER_HEIGHT = 720;
-
-  // Draw live frame to canvas
-  useEffect(() => {
-    if (!liveFrame || !canvasRef.current) return;
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const img = new Image();
-    img.onload = () => {
-      canvas.width = BROWSER_WIDTH;
-      canvas.height = BROWSER_HEIGHT;
-      ctx.drawImage(img, 0, 0, BROWSER_WIDTH, BROWSER_HEIGHT);
-    };
-    img.src = `data:image/jpeg;base64,${liveFrame}`;
-  }, [liveFrame]);
 
   // Auto-scroll logs
   useEffect(() => {
@@ -59,60 +35,6 @@ export function BrowserCard({ screenshots, isBrowsing, logs, liveFrame, onBrowse
     if (!isBrowsing) setShowLogs(false);
   }, [isBrowsing]);
 
-  // Map canvas coordinates to browser coordinates
-  const mapCoords = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
-    const rect = canvasRef.current?.getBoundingClientRect();
-    if (!rect) return null;
-    return {
-      x: Math.round((e.clientX - rect.left) * (BROWSER_WIDTH / rect.width)),
-      y: Math.round((e.clientY - rect.top) * (BROWSER_HEIGHT / rect.height)),
-    };
-  }, []);
-
-  const handleCanvasClick = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!userControl || !onBrowserInput) return;
-    const coords = mapCoords(e);
-    if (coords) {
-      // Send mouse move first — many elements need hover before click registers
-      onBrowserInput({ type: "browser_mouse_move", ...coords });
-      onBrowserInput({ type: "browser_click", ...coords });
-    }
-    canvasRef.current?.focus();
-  }, [userControl, onBrowserInput, mapCoords]);
-
-  // Throttled mouse move for hover events
-  const lastMoveRef = useRef(0);
-  const handleCanvasMouseMove = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!userControl || !onBrowserInput) return;
-    const now = Date.now();
-    if (now - lastMoveRef.current < 80) return;
-    lastMoveRef.current = now;
-    const coords = mapCoords(e);
-    if (coords) onBrowserInput({ type: "browser_mouse_move", ...coords });
-  }, [userControl, onBrowserInput, mapCoords]);
-
-  const handleCanvasScroll = useCallback((e: React.WheelEvent<HTMLCanvasElement>) => {
-    if (!userControl || !onBrowserInput) return;
-    const coords = mapCoords(e as unknown as React.MouseEvent<HTMLCanvasElement>);
-    if (coords) onBrowserInput({ type: "browser_scroll", ...coords, deltaY: e.deltaY });
-  }, [userControl, onBrowserInput, mapCoords]);
-
-  const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
-    if (!userControl || !onBrowserInput) return;
-    e.preventDefault();
-    if (e.key.length === 1) {
-      onBrowserInput({ type: "browser_type", text: e.key });
-    } else {
-      onBrowserInput({ type: "browser_key", key: e.key });
-    }
-  }, [userControl, onBrowserInput]);
-
-  const toggleControl = () => {
-    setUserControl(!userControl);
-    if (!userControl) canvasRef.current?.focus();
-  };
-
-  const hasLiveView = !!liveFrame;
   const currentScreenshot = screenshots.length > 0
     ? screenshots[viewIndex === -1 ? screenshots.length - 1 : viewIndex]
     : null;
@@ -127,20 +49,8 @@ export function BrowserCard({ screenshots, isBrowsing, logs, liveFrame, onBrowse
           <Globe className="h-4 w-4 shrink-0 text-brand" />
         )}
         <span className="flex-1 text-sm font-medium">
-          {isBrowsing ? "Live Browser" : "Browser session"}
+          Browser session
         </span>
-
-        {isBrowsing && onBrowserInput && (
-          <Button
-            size="sm"
-            variant={userControl ? "default" : "outline"}
-            className={cn("h-7 gap-1 text-xs", userControl && "bg-brand text-brand-foreground hover:bg-brand/90")}
-            onClick={toggleControl}
-          >
-            <Mouse className="h-3 w-3" />
-            {userControl ? "Release" : "Take Control"}
-          </Button>
-        )}
 
         {screenshots.length > 0 && (
           <Badge variant="secondary" className="text-xs tabular-nums">
@@ -159,23 +69,9 @@ export function BrowserCard({ screenshots, isBrowsing, logs, liveFrame, onBrowse
         </div>
       )}
 
-      {/* Live browser viewport (canvas) or screenshot fallback */}
+      {/* Viewport — screenshot only (live mode is handled by BrowserPanel now) */}
       <div className="relative bg-black">
-        {hasLiveView ? (
-          <canvas
-            ref={canvasRef}
-            tabIndex={0}
-            onClick={handleCanvasClick}
-            onMouseMove={handleCanvasMouseMove}
-            onWheel={handleCanvasScroll}
-            onKeyDown={handleKeyDown}
-            className={cn(
-              "w-full outline-none",
-              userControl ? "cursor-default" : "cursor-default"
-            )}
-            style={{ maxHeight: "500px", aspectRatio: "1280/720" }}
-          />
-        ) : currentScreenshot?.image ? (
+        {currentScreenshot?.image ? (
           <img
             src={currentScreenshot.image}
             alt={`Step ${currentScreenshot.step}`}
@@ -185,27 +81,13 @@ export function BrowserCard({ screenshots, isBrowsing, logs, liveFrame, onBrowse
         ) : (
           <div className="flex h-40 items-center justify-center text-sm text-muted-foreground">
             <MonitorPlay className="mr-2 h-5 w-5" />
-            Waiting for browser...
-          </div>
-        )}
-
-        {userControl && (
-          <div className="absolute top-2 right-2">
-            <Badge className="bg-brand text-brand-foreground text-xs animate-pulse">
-              User Control Active
-            </Badge>
-          </div>
-        )}
-
-        {isBrowsing && !userControl && hasLiveView && (
-          <div className="absolute bottom-0 left-0 right-0 h-1 overflow-hidden bg-brand/10">
-            <div className="h-full w-1/3 rounded-full bg-brand/60" style={{ animation: "slide-right 1.5s ease-in-out infinite" }} />
+            {isBrowsing ? "Waiting for first screenshot…" : "No screenshots"}
           </div>
         )}
       </div>
 
-      {/* Step info + thinking — only shown when NOT live streaming (review mode) */}
-      {currentScreenshot && !(hasLiveView && isBrowsing) && (
+      {/* Step info + thinking */}
+      {currentScreenshot && (
         <div className="border-t px-3 py-2 space-y-1.5">
           <div className="flex items-center gap-2">
             <p className="flex-1 whitespace-pre-wrap text-xs font-medium">{currentScreenshot.action}</p>

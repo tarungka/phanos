@@ -19,7 +19,14 @@ export type ServerMessage =
   | { type: "subagent_screenshot"; image: string; action: string; thinking: string; step: number; url: string; duration: number }
   | { type: "subagent_browser_log"; message: string; level: string }
   | { type: "browser_frame"; data: string; timestamp: number }
-  | { type: "timeline_summary"; message_id: string; summary: string };
+  | { type: "timeline_summary"; message_id: string; summary: string }
+  | { type: "browser_panel_open"; session_id: string; last_frame?: string | null }
+  | { type: "browser_panel_frame"; data: string; timestamp: number }
+  | { type: "browser_panel_step"; image: string; action: string; thinking: string; step: number; url: string; duration: number }
+  | { type: "browser_panel_log"; message: string; level: string }
+  | { type: "browser_panel_busy"; busy: boolean }
+  | { type: "browser_panel_done"; result: string; steps: Array<{ image: string; action: string; thinking: string; step: number; url: string; duration: number }> }
+  | { type: "browser_panel_close" };
 
 export type ConnectionStatus = "connecting" | "connected" | "disconnected";
 

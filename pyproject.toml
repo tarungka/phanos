@@ -26,3 +26,6 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+markers = [
+    "browser: tests that spawn a real Chromium instance (slow, skipped without --run-browser)",
+]

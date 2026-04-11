@@ -8,10 +8,9 @@ type Props = {
   searchQuery?: string;
   highlightMessageId?: string | null;
   onSend?: (message: string) => void;
-  onBrowserInput?: (event: Record<string, unknown>) => void;
 };
 
-export function MessageList({ messages, searchQuery, highlightMessageId, onSend, onBrowserInput }: Props) {
+export function MessageList({ messages, searchQuery, highlightMessageId, onSend }: Props) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const highlightRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -114,7 +113,6 @@ export function MessageList({ messages, searchQuery, highlightMessageId, onSend,
               message={msg}
               searchQuery={searchQuery}
               isHighlighted={msg.id === highlightMessageId}
-              onBrowserInput={onBrowserInput}
             />
           </div>
         ))}
