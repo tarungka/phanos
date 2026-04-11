@@ -174,6 +174,21 @@ class Chat:
         system = self._messages[0]
         self._messages = [system]
 
+    def _last_user_text(self) -> str:
+        """Return the plain text of the most recent user message, or ""."""
+        for m in reversed(self._messages):
+            if m.get("role") != "user":
+                continue
+            content = m.get("content", "")
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        return part.get("text", "")
+            return ""
+        return ""
+
     def _get_coordinator_tools(self, mcp_bridge: MCPBridge) -> list[dict]:
         """Get the tools for the coordinator agent — just delegate + get_current_time."""
         tools = [DELEGATE_TOOL_DEFINITION]
@@ -426,11 +441,12 @@ class Chat:
                             or args.get("query")
                             or args.get("q")
                             or (queries[0] if isinstance(queries, list) and queries else "")
+                            or self._last_user_text()
                             or json.dumps(args)
                         )
                         logger.warning(
-                            "send: rewriting hallucinated category-as-tool call %r → delegate(tools=[%r])",
-                            original_cat, original_cat,
+                            "send: rewriting hallucinated category-as-tool call %r → delegate(task=%r, tools=[%r])",
+                            original_cat, task_text[:200], original_cat,
                         )
                         args = {"task": task_text, "tools": [original_cat]}
                         tc = {"id": tc["id"], "name": "delegate"}
