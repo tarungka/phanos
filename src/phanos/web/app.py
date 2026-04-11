@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -529,46 +530,67 @@ async def chat_ws(ws: WebSocket):
                             task_desc = item.arguments.get("task", "")
                             browser_tool_call_id = item.id
 
-                            async def run_browser_bg(task: str, tool_call_id: str):
+                            async def run_browser_bg(task: str, tool_call_id: str, session_id: str):
+                                steps_captured: list[dict] = []
                                 try:
-                                    async for progress in chat.run_browser_subagent(task):
-                                        if isinstance(progress, SubAgentScreenshot):
+                                    pb = await _ensure_browser(session_id)
+                                    await ws.send_text(json.dumps({
+                                        "type": "browser_panel_busy",
+                                        "busy": True,
+                                    }))
+                                    final_result = ""
+                                    async for progress in pb.run_agent(task):
+                                        if isinstance(progress, BrowserStep):
+                                            steps_captured.append({
+                                                "image": progress.screenshot,
+                                                "action": progress.action,
+                                                "thinking": progress.thinking,
+                                                "step": progress.step,
+                                                "url": progress.url,
+                                                "duration": progress.duration,
+                                            })
                                             await ws.send_text(json.dumps({
-                                                "type": "subagent_screenshot",
-                                                "image": progress.image,
+                                                "type": "browser_panel_step",
+                                                "image": progress.screenshot,
                                                 "action": progress.action,
                                                 "thinking": progress.thinking,
                                                 "step": progress.step,
                                                 "url": progress.url,
                                                 "duration": progress.duration,
                                             }))
-                                        elif isinstance(progress, SubAgentBrowserFrame):
+                                        elif isinstance(progress, BrowserLog):
                                             await ws.send_text(json.dumps({
-                                                "type": "browser_frame",
-                                                "data": progress.data,
-                                                "timestamp": progress.timestamp,
-                                            }))
-                                        elif isinstance(progress, SubAgentBrowserLog):
-                                            await ws.send_text(json.dumps({
-                                                "type": "subagent_browser_log",
+                                                "type": "browser_panel_log",
                                                 "message": progress.message,
                                                 "level": progress.level,
                                             }))
-                                        elif isinstance(progress, SubAgentDone):
-                                            # Inject browser result back into chat history
-                                            # so the coordinator has real data for follow-up questions
-                                            for m in chat.messages:
-                                                if m.get("role") == "tool" and m.get("tool_call_id") == tool_call_id:
-                                                    m["content"] = f"[Browser result]: {progress.result}"
-                                                    break
-                                            await ws.send_text(json.dumps({
-                                                "type": "subagent_done",
-                                                "result": progress.result[:2000],
-                                            }))
-                                            # Persist updated result to session
-                                            if current_session:
-                                                current_session.messages = list(chat.messages)
-                                                sessions.save_session(current_session)
+                                        elif isinstance(progress, BrowserDone):
+                                            final_result = progress.result
+
+                                    # Inject result into chat history for follow-ups
+                                    for m in chat.messages:
+                                        if m.get("role") == "tool" and m.get("tool_call_id") == tool_call_id:
+                                            m["content"] = f"[Browser result]: {final_result}"
+                                            break
+
+                                    await ws.send_text(json.dumps({
+                                        "type": "browser_panel_busy",
+                                        "busy": False,
+                                    }))
+                                    await ws.send_text(json.dumps({
+                                        "type": "browser_panel_done",
+                                        "result": final_result[:2000],
+                                        "steps": steps_captured,
+                                    }))
+
+                                    if current_session:
+                                        current_session.messages = list(chat.messages)
+                                        sessions.save_session(current_session)
+                                except BrowserBusyError as e:
+                                    await ws.send_text(json.dumps({
+                                        "type": "error",
+                                        "content": str(e),
+                                    }))
                                 except Exception as e:
                                     logger.exception("Background browser agent error")
                                     await ws.send_text(json.dumps({
@@ -576,7 +598,8 @@ async def chat_ws(ws: WebSocket):
                                         "content": f"Browser agent error: {e}",
                                     }))
 
-                            asyncio.create_task(run_browser_bg(task_desc, browser_tool_call_id))
+                            session_id = current_session.meta.id if current_session else f"transient-{uuid.uuid4().hex[:8]}"
+                            asyncio.create_task(run_browser_bg(task_desc, browser_tool_call_id, session_id))
                             # Send the start signal but DON'T block
                             await ws.send_text(json.dumps({
                                 "type": "tool_call",
