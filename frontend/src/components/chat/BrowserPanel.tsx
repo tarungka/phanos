@@ -104,15 +104,18 @@ export function BrowserPanel({ sessionId, liveFrame, logs, isBusy, url, awaiting
   }, [userControl, onBrowserInput]);
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-card">
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-card">
       {/* Header */}
-      <div className="flex items-center gap-2 border-b px-3 py-2">
+      <div className="flex min-w-0 items-center gap-2 border-b px-3 py-2">
         {isBusy ? (
           <Loader2 className="h-4 w-4 shrink-0 animate-spin text-brand" />
         ) : (
           <Globe className="h-4 w-4 shrink-0 text-brand" />
         )}
-        <span className="flex-1 truncate text-xs font-mono text-muted-foreground">
+        <span
+          className="min-w-0 flex-1 truncate text-xs font-mono text-muted-foreground"
+          title={url || `Session ${sessionId.slice(0, 8)}`}
+        >
           {url || `Session ${sessionId.slice(0, 8)}`}
         </span>
         <Button

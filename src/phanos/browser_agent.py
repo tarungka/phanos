@@ -76,10 +76,97 @@ class PersistentBrowser:
         self.stream: BrowserStream | None = None
         self._busy: bool = False
         self._frame_task: asyncio.Task | None = None
+        self._watch_task: asyncio.Task | None = None
         self._last_frame: BrowserFrame | None = None
         self.frame_queue: asyncio.Queue = asyncio.Queue(maxsize=4)
         self._closed = False
         self._chrome_port: int = 0
+
+    async def _drain_loop(self) -> None:
+        """Pump frames from the active BrowserStream into our shared frame_queue.
+
+        Stops when the current stream emits a None sentinel (which happens
+        whenever stream.stop() is called or the CDP connection drops). On a
+        target swap we cancel and re-spawn this task to follow the new stream.
+        """
+        while True:
+            stream = self.stream
+            if stream is None:
+                return
+            frame = await stream.get_frame()
+            if frame is None:
+                return
+            self._last_frame = frame
+            if self.frame_queue.full():
+                try:
+                    self.frame_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                self.frame_queue.put_nowait(frame)
+            except asyncio.QueueFull:
+                pass
+
+    async def _watch_active_page(self, interval: float = 2.0) -> None:
+        """Poll Chrome's /json endpoint for the currently-active page target.
+
+        If Chrome rotates page targets (cross-origin redirect, popup, new tab),
+        the original screencast subscription is on a stale target and frames
+        stop flowing. We detect that here, swap to the new target's WS URL,
+        and re-spawn the drain task. Runs until close() cancels the task.
+        """
+        while not self._closed:
+            try:
+                await asyncio.sleep(interval)
+                if self._closed:
+                    return
+                async with httpx.AsyncClient(timeout=2.0) as client:
+                    resp = await client.get(f"{self.cdp_http}/json")
+                    pages = resp.json()
+                # Pick the first non-extension page target
+                target = None
+                for p in pages:
+                    if p.get("type") == "page" and not p.get("url", "").startswith("chrome-extension://"):
+                        target = p
+                        break
+                if not target:
+                    continue
+                new_ws = target.get("webSocketDebuggerUrl", "")
+                if not new_ws or new_ws == self.page_ws_url:
+                    continue
+                logger.info(
+                    "PersistentBrowser %s: target rotated %s → %s (url=%s)",
+                    self.session_id,
+                    self.page_ws_url.split("/")[-1] if self.page_ws_url else "?",
+                    new_ws.split("/")[-1],
+                    target.get("url", ""),
+                )
+                # Stop old stream + drain task, spin up new one
+                old_stream = self.stream
+                self.page_ws_url = new_ws
+                self.stream = BrowserStream(new_ws)
+                try:
+                    await self.stream.start()
+                except Exception as e:
+                    logger.warning("PersistentBrowser %s: failed to attach to new target: %s", self.session_id, e)
+                    self.stream = old_stream
+                    continue
+                if self._frame_task:
+                    self._frame_task.cancel()
+                    try:
+                        await self._frame_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                if old_stream is not None:
+                    try:
+                        await old_stream.stop()
+                    except Exception:
+                        pass
+                self._frame_task = asyncio.create_task(self._drain_loop())
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                logger.debug("PersistentBrowser %s: target watcher iteration failed: %s", self.session_id, e)
 
     @classmethod
     async def create(cls, session_id: str) -> "PersistentBrowser":
@@ -91,23 +178,8 @@ class PersistentBrowser:
         pb.stream = BrowserStream(pb.page_ws_url)
         await pb.stream.start()
 
-        async def _drain():
-            while True:
-                frame = await pb.stream.get_frame()  # type: ignore[union-attr]
-                if frame is None:
-                    break
-                pb._last_frame = frame
-                if pb.frame_queue.full():
-                    try:
-                        pb.frame_queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        pass
-                try:
-                    pb.frame_queue.put_nowait(frame)
-                except asyncio.QueueFull:
-                    pass
-
-        pb._frame_task = asyncio.create_task(_drain())
+        pb._frame_task = asyncio.create_task(pb._drain_loop())
+        pb._watch_task = asyncio.create_task(pb._watch_active_page())
         logger.info("PersistentBrowser created for session %s on port %d", session_id, pb._chrome_port)
         return pb
 
@@ -116,6 +188,13 @@ class PersistentBrowser:
         if self._closed:
             return
         self._closed = True
+
+        if self._watch_task:
+            self._watch_task.cancel()
+            try:
+                await self._watch_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
         if self._frame_task:
             self._frame_task.cancel()
