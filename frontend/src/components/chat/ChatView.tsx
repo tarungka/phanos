@@ -10,7 +10,7 @@ import { TimelinePanel } from "./TimelinePanel";
 import { useSearch } from "@/hooks/useSearch";
 import { useTimeline } from "@/hooks/useTimeline";
 import { Button } from "@/components/ui/button";
-import { Moon, Sun, PanelLeft, PanelRight, Brain, Sparkles, Link, Check } from "lucide-react";
+import { Moon, Sun, PanelLeft, PanelRight, Brain, Sparkles, Link, Check, Settings as SettingsIcon } from "lucide-react";
 import { useTheme } from "next-themes";
 import { cn } from "@/lib/utils";
 
@@ -131,6 +131,9 @@ export function ChatView() {
             )}
           </div>
           <div className="flex items-center gap-2">
+            <a href="#/settings" className="rounded p-1.5 hover:bg-muted" title="Settings">
+              <SettingsIcon className="h-4 w-4" />
+            </a>
             <Button
               variant={thinkingEnabled ? "default" : "ghost"}
               size="icon"

@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 
+import httpx
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -25,6 +27,7 @@ from phanos.chat import (
 )
 from phanos.mcp_bridge import MCPBridge
 from phanos import sessions
+from phanos.settings import get_settings, save_settings, set_global
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent.parent / "frontend" / "dist"
 LEGACY_STATIC = Path(__file__).parent / "static"
@@ -34,12 +37,136 @@ bridge = MCPBridge()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await bridge.connect()
+    s = get_settings()
+    await bridge.connect(enabled=set(s.mcp.enabled))
     yield
     await bridge.disconnect()
 
 
 app = FastAPI(title="Phanos", lifespan=lifespan)
+
+
+# --- Settings helpers ---
+
+def _mask_key(key: str) -> dict:
+    if not key:
+        return {"set": False, "preview": ""}
+    tail = key[-4:] if len(key) >= 4 else "••••"
+    return {"set": True, "preview": f"{key[:3]}•••••{tail}"}
+
+
+# --- REST API for settings ---
+
+@app.get("/api/settings")
+async def api_get_settings():
+    s = get_settings()
+    body = s.to_dict()
+    body["api_keys"] = {
+        "openai": _mask_key(s.api_keys.openai),
+        "anthropic": _mask_key(s.api_keys.anthropic),
+        "gemini": _mask_key(s.api_keys.gemini),
+        "ollama_url": s.api_keys.ollama_url,
+    }
+    return body
+
+
+@app.post("/api/settings")
+async def api_post_settings(patch: dict):
+    s = get_settings()
+    # Handle api_keys specially: accept raw strings, ignore masked dict shapes
+    if isinstance(patch.get("api_keys"), dict):
+        target = s.api_keys
+        for k, v in patch["api_keys"].items():
+            if k == "ollama_url" and isinstance(v, str):
+                target.ollama_url = v
+            elif k in ("openai", "anthropic", "gemini") and isinstance(v, str):
+                setattr(target, k, v)  # empty string clears the key
+    for section in ("chat", "agent", "browser", "mcp"):
+        data = patch.get(section)
+        if not isinstance(data, dict):
+            continue
+        target = getattr(s, section)
+        for k, v in data.items():
+            if hasattr(target, k):
+                setattr(target, k, v)
+    if "active_preset" in patch:
+        s.active_preset = patch["active_preset"]
+    save_settings(s)
+    s.notify()
+    # Hot-reconnect is attempted; if anyio cancel-scope constraints prevent it
+    # (e.g. the stdio_client contexts were created in the lifespan task), we log
+    # a warning and skip — the user must restart the server for MCP changes.
+    if "mcp" in patch:
+        try:
+            await bridge.reconnect(set(s.mcp.enabled))
+            logger.info("MCP bridge reconnected with enabled=%s", s.mcp.enabled)
+        except Exception:
+            logger.warning(
+                "MCP hot-reconnect failed (anyio cancel-scope limitation) — "
+                "restart the server for MCP changes to take effect"
+            )
+    return await api_get_settings()
+
+
+@app.get("/api/mcp/servers")
+async def api_mcp_servers():
+    config_path = Path("mcp_servers.json")
+    if not config_path.exists():
+        return {"servers": []}
+    try:
+        raw = json.loads(config_path.read_text())
+    except Exception:
+        return {"servers": []}
+    all_names = list(raw.get("mcpServers", {}).keys())
+    s = get_settings()
+    return {
+        "servers": [
+            {"name": n, "enabled": n in s.mcp.enabled}
+            for n in all_names
+        ]
+    }
+
+
+@app.get("/api/models/ollama")
+async def api_ollama_models():
+    s = get_settings()
+    base = s.api_keys.ollama_url.rstrip("/").removesuffix("/v1")
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            r = await client.get(f"{base}/api/tags")
+            r.raise_for_status()
+            data = r.json()
+            return {"models": [m["name"] for m in data.get("models", [])], "error": None}
+    except Exception as e:
+        return {"models": [], "error": str(e)}
+
+
+@app.post("/api/settings/test-connection")
+async def api_test_connection(body: dict):
+    provider = body.get("provider")
+    s = get_settings()
+    try:
+        if provider == "ollama":
+            async with httpx.AsyncClient(timeout=3.0) as c:
+                r = await c.get(s.api_keys.ollama_url.rstrip("/").removesuffix("/v1") + "/api/tags")
+                r.raise_for_status()
+        elif provider == "openai":
+            from openai import AsyncOpenAI
+            client = AsyncOpenAI(api_key=s.api_keys.openai)
+            await client.models.list()
+        elif provider == "anthropic":
+            from anthropic import AsyncAnthropic
+            client = AsyncAnthropic(api_key=s.api_keys.anthropic)
+            await client.models.list()
+        elif provider == "gemini":
+            from google import genai
+            client = genai.Client(api_key=s.api_keys.gemini)
+            await client.aio.models.list()
+        else:
+            return {"ok": False, "error": f"Unknown provider: {provider}"}
+        return {"ok": True, "error": None}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 
 
 # --- REST API for sessions ---

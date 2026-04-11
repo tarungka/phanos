@@ -1,0 +1,86 @@
+"""OpenAI-compatible provider — powers both OpenAI and Ollama."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from typing import Any
+
+from openai import AsyncOpenAI
+
+from phanos.providers.base import ChatChunk
+
+
+class OpenAICompatProvider:
+    def __init__(self, name: str, base_url: str, api_key: str):
+        self.name = name
+        self._client = AsyncOpenAI(base_url=base_url, api_key=api_key or "none")
+
+    def supports_vision(self) -> bool:
+        return True
+
+    def supports_tools(self) -> bool:
+        return True
+
+    async def stream_chat(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None,
+        **params: Any,
+    ) -> AsyncIterator[ChatChunk]:
+        kwargs: dict[str, Any] = {
+            "model": params.get("model"),
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "temperature": params.get("temperature", 0.7),
+            "top_p": params.get("top_p", 1.0),
+        }
+        if params.get("max_tokens"):
+            kwargs["max_tokens"] = params["max_tokens"]
+        if tools:
+            kwargs["tools"] = tools
+        if self.name == "ollama" and params.get("num_ctx"):
+            kwargs["extra_body"] = {"options": {"num_ctx": params["num_ctx"]}}
+
+        stream = await self._client.chat.completions.create(**kwargs)
+
+        pending_tool_calls: dict[int, dict] = {}
+        async for chunk in stream:
+            # Usage-only frame (no choices) — emitted as the final chunk when include_usage=True
+            if not chunk.choices:
+                if chunk.usage is not None:
+                    yield ChatChunk(usage={
+                        "prompt_tokens": chunk.usage.prompt_tokens,
+                        "completion_tokens": chunk.usage.completion_tokens,
+                        "total_tokens": chunk.usage.total_tokens,
+                    })
+                continue
+
+            delta = chunk.choices[0].delta
+            finish = chunk.choices[0].finish_reason
+
+            if delta.content:
+                yield ChatChunk(content=delta.content)
+
+            if delta.tool_calls:
+                for tc in delta.tool_calls:
+                    idx = tc.index
+                    if idx not in pending_tool_calls:
+                        pending_tool_calls[idx] = {
+                            "id": tc.id or "",
+                            "name": "",
+                            "arguments": "",
+                        }
+                    if tc.function.name:
+                        pending_tool_calls[idx]["name"] += tc.function.name
+                    if tc.function.arguments:
+                        pending_tool_calls[idx]["arguments"] += tc.function.arguments
+
+            if finish:
+                if pending_tool_calls:
+                    yield ChatChunk(
+                        tool_calls=list(pending_tool_calls.values()),
+                        finish_reason=finish,
+                    )
+                else:
+                    yield ChatChunk(finish_reason=finish)

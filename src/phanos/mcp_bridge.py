@@ -25,8 +25,13 @@ class MCPBridge:
         self._contexts: list[Any] = []  # keep context managers alive
         self._tools: dict[str, tuple[str, types.Tool]] = {}  # tool_name -> (server_name, Tool)
 
-    async def connect(self, config_path: Path = DEFAULT_CONFIG_PATH) -> None:
-        """Read MCP server config and connect to each server."""
+    async def connect(self, config_path: Path = DEFAULT_CONFIG_PATH, enabled: set[str] | None = None) -> None:
+        """Read MCP server config and connect to each server.
+
+        Args:
+            config_path: Path to mcp_servers.json.
+            enabled: If provided, only servers whose names are in this set are connected.
+        """
         if not config_path.exists():
             logger.info("No MCP server config found at %s — running without tools.", config_path)
             return
@@ -36,6 +41,9 @@ class MCPBridge:
 
         connected = 0
         for name, server_conf in servers.items():
+            if enabled is not None and name not in enabled:
+                logger.info("MCP: skipping server '%s' (not in enabled list)", name)
+                continue
             try:
                 await self._connect_stdio(name, server_conf)
                 connected += 1
@@ -134,6 +142,11 @@ class MCPBridge:
         self._contexts.clear()
         self._sessions.clear()
         self._tools.clear()
+
+    async def reconnect(self, enabled: set[str]) -> None:
+        """Disconnect all servers then reconnect with the given enabled set."""
+        await self.disconnect()
+        await self.connect(enabled=enabled)
 
     @property
     def has_tools(self) -> bool:
