@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
 from phanos.providers.base import ChatChunk
+
+logger = logging.getLogger("phanos.providers.anthropic")
 
 
 def _decode_data_url(url: str) -> tuple[str, str]:
@@ -132,6 +135,11 @@ class AnthropicProvider:
         if anth_tools:
             kwargs["tools"] = anth_tools
 
+        logger.debug(
+            "anthropic stream_chat: model=%s n_messages=%d n_tools=%d has_system=%s max_tokens=%s",
+            kwargs["model"], len(anth_messages), len(anth_tools) if anth_tools else 0,
+            bool(system), kwargs.get("max_tokens"),
+        )
         async with self._client.messages.stream(**kwargs) as stream:
             current_tool: dict | None = None
             async for event in stream:

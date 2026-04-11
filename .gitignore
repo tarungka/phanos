@@ -26,3 +26,5 @@ claude_src_map/
 .superpowers/
 .worktrees/
 data/settings.json
+data/logs/
+*.log

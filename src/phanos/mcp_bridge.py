@@ -116,12 +116,26 @@ class MCPBridge:
     async def call_tool(self, name: str, arguments: dict) -> str:
         """Dispatch a tool call to the correct MCP server and return the text result."""
         if name not in self._tools:
+            logger.warning(
+                "call_tool: unknown tool %r (available=%d, known_names=%s)",
+                name, len(self._tools), list(self._tools.keys())[:20],
+            )
             return f"Error: unknown tool '{name}'"
 
         server_name, _ = self._tools[name]
         session = self._sessions[server_name]
 
-        result = await session.call_tool(name, arguments=arguments)
+        try:
+            args_preview = json.dumps(arguments, default=str)[:400]
+        except Exception:
+            args_preview = repr(arguments)[:400]
+        logger.info("call_tool: name=%s server=%s args=%s", name, server_name, args_preview)
+
+        try:
+            result = await session.call_tool(name, arguments=arguments)
+        except Exception as e:
+            logger.exception("call_tool: %s on %s raised: %s", name, server_name, e)
+            return f"Error calling tool '{name}': {e}"
 
         # Extract text from content blocks
         parts = []
@@ -130,7 +144,9 @@ class MCPBridge:
                 parts.append(block.text)
             else:
                 parts.append(str(block))
-        return "\n".join(parts)
+        text = "\n".join(parts)
+        logger.debug("call_tool: name=%s result=%r", name, text[:800])
+        return text
 
     async def disconnect(self) -> None:
         """Shut down all MCP sessions and transports."""

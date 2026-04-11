@@ -7,6 +7,9 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.theme import Theme
 
+from phanos.logging_setup import setup_logging
+setup_logging()
+
 from phanos.chat import Chat, ToolCall
 from phanos.mcp_bridge import MCPBridge
 

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
 from openai import AsyncOpenAI
 
 from phanos.providers.base import ChatChunk
+
+logger = logging.getLogger("phanos.providers.openai_compat")
 
 
 class OpenAICompatProvider:
@@ -42,7 +45,17 @@ class OpenAICompatProvider:
         if self.name == "ollama" and params.get("num_ctx"):
             kwargs["extra_body"] = {"options": {"num_ctx": params["num_ctx"]}}
 
-        stream = await self._client.chat.completions.create(**kwargs)
+        logger.debug(
+            "%s stream_chat: model=%s n_messages=%d n_tools=%d temperature=%s top_p=%s max_tokens=%s",
+            self.name, kwargs["model"], len(messages),
+            len(tools) if tools else 0,
+            kwargs.get("temperature"), kwargs.get("top_p"), kwargs.get("max_tokens"),
+        )
+        try:
+            stream = await self._client.chat.completions.create(**kwargs)
+        except Exception as e:
+            logger.exception("%s stream_chat: provider call failed: %s", self.name, e)
+            raise
 
         # Runaway-reasoning guard: some Ollama builds emit reasoning tokens on
         # delta.model_extra["reasoning"] that don't count against max_tokens, so
@@ -56,6 +69,11 @@ class OpenAICompatProvider:
             # Usage-only frame (no choices) — emitted as the final chunk when include_usage=True
             if not chunk.choices:
                 if chunk.usage is not None:
+                    logger.info(
+                        "%s usage: prompt=%d completion=%d total=%d",
+                        self.name, chunk.usage.prompt_tokens,
+                        chunk.usage.completion_tokens, chunk.usage.total_tokens,
+                    )
                     yield ChatChunk(usage={
                         "prompt_tokens": chunk.usage.prompt_tokens,
                         "completion_tokens": chunk.usage.completion_tokens,
@@ -73,6 +91,10 @@ class OpenAICompatProvider:
             if reasoning:
                 reasoning_chars_seen += len(reasoning)
                 if reasoning_chars_seen > _reasoning_cap_chars:
+                    logger.warning(
+                        "%s stream_chat: reasoning cap hit at %d chars, truncating",
+                        self.name, reasoning_chars_seen,
+                    )
                     yield ChatChunk(
                         thinking="\n\n[reasoning truncated — cap reached]",
                         finish_reason="length",

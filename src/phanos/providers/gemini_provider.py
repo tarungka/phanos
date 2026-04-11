@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
 from phanos.providers.base import ChatChunk
+
+logger = logging.getLogger("phanos.providers.gemini")
 
 
 def _translate_messages(messages: list[dict]) -> tuple[str, list[dict]]:
@@ -96,11 +99,20 @@ class GeminiProvider:
         if gem_tools:
             config["tools"] = gem_tools
 
-        stream = await self._client.aio.models.generate_content_stream(
-            model=params.get("model", "gemini-2.0-flash"),
-            contents=contents,
-            config=config,
+        model_name = params.get("model", "gemini-2.0-flash")
+        logger.debug(
+            "gemini stream_chat: model=%s n_contents=%d has_system=%s has_tools=%s",
+            model_name, len(contents), bool(system), bool(gem_tools),
         )
+        try:
+            stream = await self._client.aio.models.generate_content_stream(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+        except Exception as e:
+            logger.exception("gemini stream_chat: provider call failed: %s", e)
+            raise
         async for event in stream:
             if event.text:
                 yield ChatChunk(content=event.text)

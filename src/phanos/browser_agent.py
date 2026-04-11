@@ -15,7 +15,7 @@ import httpx
 from phanos.settings import get_settings
 from phanos.browser_stream import BrowserStream, BrowserFrame
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("phanos.browser")
 
 SCREENSHOTS_DIR = Path("data/screenshots")
 CHROME_PROFILE_DIR = Path("data/chrome-profile")
@@ -250,6 +250,13 @@ class PersistentBrowser:
             except Exception:
                 pass
 
+            logger.info(
+                "browser step=%d action=%r url=%s duration=%.2fs session=%s",
+                step_count, action_desc[:200], current_url, duration, self.session_id,
+            )
+            if thinking:
+                logger.debug("browser step=%d thinking=%r", step_count, thinking[:600])
+
             await event_queue.put(BrowserStep(
                 screenshot=screenshot_url,
                 action=action_desc,
@@ -261,11 +268,14 @@ class PersistentBrowser:
 
         async def _run_agent_inner():
             try:
+                logger.info("run_agent: session=%s task=%r max_steps=%d", self.session_id, task[:300], s.browser.max_steps)
                 history = await agent.run(max_steps=s.browser.max_steps, on_step_end=on_step_end)
                 result = history.final_result() if history else "Browser task completed"
+                logger.info("run_agent: session=%s completed, result_len=%d result=%r",
+                            self.session_id, len(result or ""), (result or "")[:400])
                 await event_queue.put(BrowserDone(result=result or "Browser task completed"))
             except Exception as e:
-                logger.exception("Browser agent failed")
+                logger.exception("run_agent: session=%s failed: %s", self.session_id, e)
                 await event_queue.put(BrowserDone(result=f"Browser agent error: {e}"))
             finally:
                 bu_logger.removeHandler(log_handler)

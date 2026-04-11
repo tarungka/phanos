@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+logger = logging.getLogger("phanos.sessions")
 
 SESSIONS_DIR = Path("data/sessions")
 
@@ -61,15 +64,25 @@ def save_session(session: SessionData) -> None:
         "meta": asdict(session.meta),
         "messages": session.messages,
     }, indent=2))
+    logger.debug(
+        "save_session: id=%s title=%r n_messages=%d path=%s",
+        session.meta.id, session.meta.title, len(session.messages), path,
+    )
 
 
 def load_session(session_id: str) -> SessionData | None:
     """Load a session from disk."""
     path = _session_path(session_id)
     if not path.exists():
+        logger.warning("load_session: id=%s not found at %s", session_id, path)
         return None
-    data = json.loads(path.read_text())
+    try:
+        data = json.loads(path.read_text())
+    except json.JSONDecodeError:
+        logger.exception("load_session: id=%s corrupt JSON at %s", session_id, path)
+        return None
     meta = SessionMeta(**data["meta"])
+    logger.info("load_session: id=%s title=%r n_messages=%d", meta.id, meta.title, len(data.get("messages", [])))
     return SessionData(meta=meta, messages=data.get("messages", []))
 
 

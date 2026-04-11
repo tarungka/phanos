@@ -10,13 +10,10 @@ from pathlib import Path
 
 import httpx
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-    datefmt="%H:%M:%S",
-)
-logger = logging.getLogger("phanos")
+# Configure logging FIRST so every other import picks up the handlers.
+from phanos.logging_setup import setup_logging, summarize
+setup_logging()
+logger = logging.getLogger("phanos.web")
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
@@ -289,6 +286,8 @@ async def api_session_log(session_id: str):
 @app.websocket("/ws/chat")
 async def chat_ws(ws: WebSocket):
     await ws.accept()
+    ws_id = uuid.uuid4().hex[:8]
+    logger.info("ws_chat: connected id=%s peer=%s", ws_id, getattr(ws.client, "host", "?"))
     chat = Chat()
     current_session: sessions.SessionData | None = None
 
@@ -324,9 +323,12 @@ async def chat_ws(ws: WebSocket):
     async def _ensure_browser(session_id: str) -> PersistentBrowser:
         pb = browsers.get(session_id)
         if pb is None:
+            logger.info("ws=%s ensure_browser: creating new PersistentBrowser for session=%s", ws_id, session_id)
             pb = await PersistentBrowser.create(session_id)
             browsers[session_id] = pb
             frame_forwarders[session_id] = asyncio.create_task(_forward_frames(pb))
+        else:
+            logger.debug("ws=%s ensure_browser: reusing PersistentBrowser for session=%s", ws_id, session_id)
         await ws.send_text(json.dumps({
             "type": "browser_panel_open",
             "session_id": session_id,
@@ -345,13 +347,22 @@ async def chat_ws(ws: WebSocket):
         try:
             while True:
                 data = await ws.receive_text()
-                msg = json.loads(data)
+                try:
+                    msg = json.loads(data)
+                except Exception as e:
+                    logger.warning("ws=%s recv: invalid JSON (%s): %r", ws_id, e, data[:200])
+                    continue
                 msg_type = msg.get("type", "")
+                # Avoid logging full frame/image payloads — log keys and shape instead
+                loggable = {k: (f"<{len(v)} bytes>" if isinstance(v, str) and len(v) > 200 else v)
+                            for k, v in msg.items() if k not in ("image", "data", "last_frame")}
+                logger.debug("ws=%s recv: type=%s payload=%s", ws_id, msg_type or "<no-type>", summarize(loggable, max_chars=400))
 
                 # Stop button: cancel whatever chat.send is currently streaming
                 if msg_type == "stop":
                     task = stream_state.get("task")
                     if task is not None and not task.done():
+                        logger.info("ws=%s recv stop: cancelling active stream", ws_id)
                         task.cancel()
                     continue
 
@@ -418,12 +429,17 @@ async def chat_ws(ws: WebSocket):
             # Handle session loading
             if msg.get("type") == "load_session":
                 session_id = msg.get("session_id", "")
+                logger.info("ws=%s load_session: id=%s", ws_id, session_id)
                 session = sessions.load_session(session_id)
                 if session:
                     current_session = session
                     current_session_id["id"] = session.meta.id
                     chat = Chat()
                     chat._messages = list(session.messages)
+                    logger.info(
+                        "ws=%s load_session: loaded id=%s n_messages=%d title=%r",
+                        ws_id, session.meta.id, len(session.messages), session.meta.title,
+                    )
                     await ws.send_text(json.dumps({
                         "type": "session_loaded",
                         "session_id": session.meta.id,
@@ -439,6 +455,8 @@ async def chat_ws(ws: WebSocket):
                         }))
                     else:
                         await ws.send_text(json.dumps({"type": "browser_panel_close"}))
+                else:
+                    logger.warning("ws=%s load_session: id=%s not found", ws_id, session_id)
                 continue
 
             # Handle new session creation
@@ -446,6 +464,7 @@ async def chat_ws(ws: WebSocket):
                 current_session = sessions.create_session(msg.get("title", "New conversation"))
                 current_session_id["id"] = current_session.meta.id
                 chat = Chat()
+                logger.info("ws=%s new_session: id=%s", ws_id, current_session.meta.id)
                 await ws.send_text(json.dumps({
                     "type": "session_created",
                     "session_id": current_session.meta.id,
@@ -455,6 +474,7 @@ async def chat_ws(ws: WebSocket):
 
             if msg.get("type") == "browser_close":
                 sid = current_session_id["id"]
+                logger.info("ws=%s browser_close: session=%s has_browser=%s", ws_id, sid, sid in browsers if sid else False)
                 if sid and sid in browsers:
                     task = frame_forwarders.pop(sid, None)
                     if task:
@@ -462,7 +482,7 @@ async def chat_ws(ws: WebSocket):
                     try:
                         await browsers.pop(sid).close()
                     except Exception:
-                        pass
+                        logger.exception("ws=%s browser_close: close() raised for session=%s", ws_id, sid)
                     await ws.send_text(json.dumps({"type": "browser_panel_close"}))
                 continue
 
@@ -701,6 +721,7 @@ async def chat_ws(ws: WebSocket):
             current_session.messages = list(chat.messages)
             sessions.save_session(current_session)
     finally:
+        logger.info("ws=%s cleanup: closing %d persistent browser(s)", ws_id, len(browsers))
         for sid, pb in list(browsers.items()):
             task = frame_forwarders.pop(sid, None)
             if task:
@@ -708,13 +729,14 @@ async def chat_ws(ws: WebSocket):
             try:
                 await pb.close()
             except Exception:
-                pass
+                logger.exception("ws=%s cleanup: pb.close() raised for session=%s", ws_id, sid)
         browsers.clear()
         receiver_task.cancel()
         try:
             await receiver_task
         except (asyncio.CancelledError, Exception):
             pass
+        logger.info("ws=%s disconnected", ws_id)
 
 
 # --- Debug browser session (standalone, no AI) ---

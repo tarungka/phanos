@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -16,6 +17,9 @@ from phanos.config import (
     SUBAGENT_SERVER_MAP,
     SUBAGENT_SYSTEM_PROMPT,
 )
+from phanos.logging_setup import summarize
+
+logger = logging.getLogger("phanos.chat")
 
 if TYPE_CHECKING:
     from phanos.mcp_bridge import MCPBridge
@@ -140,11 +144,26 @@ class Chat:
         effective_prompt = system_prompt if system_prompt is not None else self._settings.chat.system_prompt
         self._messages: list[dict] = [{"role": "system", "content": effective_prompt}]
         self._browser_running = False  # Guard against multiple simultaneous browser sessions
+        logger.debug(
+            "Chat.__init__: provider=%s model=%s num_ctx=%s system_prompt_len=%d",
+            self._settings.chat.provider,
+            self._settings.chat.model,
+            self._settings.chat.num_ctx,
+            len(effective_prompt),
+        )
 
     def reload_settings(self) -> None:
         """Re-read live settings and rebuild the provider."""
+        prev_provider = self._settings.chat.provider
+        prev_model = self._settings.chat.model
         self._settings = get_settings()
         self._provider = build_provider(self._settings.chat, self._settings.api_keys)
+        if prev_provider != self._settings.chat.provider or prev_model != self._settings.chat.model:
+            logger.info(
+                "Chat.reload_settings: provider %s→%s, model %s→%s",
+                prev_provider, self._settings.chat.provider,
+                prev_model, self._settings.chat.model,
+            )
 
     @property
     def messages(self) -> list[dict]:
@@ -179,6 +198,7 @@ class Chat:
         approve_tool: Callable[[ApprovalRequest], Awaitable[bool]] | None = None,
     ) -> AsyncGenerator[SubAgentThinking | SubAgentToolCall | SubAgentDone, None]:
         """Run a sub-agent with fresh context. Yields progress events."""
+        logger.info("run_subagent: task=%r tool_categories=%s", task[:500], tool_categories)
         subagent = Chat(system_prompt=SUBAGENT_SYSTEM_PROMPT, settings=self._settings)
 
         # Dynamically discover tools from MCP servers mapped to requested categories
@@ -203,6 +223,8 @@ class Chat:
                             "parameters": tool.inputSchema,
                         },
                     })
+        logger.debug("run_subagent: discovered %d tools for categories=%s: %s",
+                     len(tools), tool_categories, [t["function"]["name"] for t in tools])
 
         subagent._messages.append({"role": "user", "content": task})
 
@@ -214,16 +236,19 @@ class Chat:
             "num_ctx": self._settings.chat.num_ctx,
         }
 
-        for _ in range(self._settings.agent.max_tool_iterations):
+        for iteration in range(self._settings.agent.max_tool_iterations):
             full_content = ""
+            sa_thinking = ""
             sa_tool_calls: list[dict] = []
 
+            logger.debug("run_subagent: iteration=%d n_messages=%d", iteration, len(subagent._messages))
             async for chunk in subagent._provider.stream_chat(
                 messages=subagent._messages,
                 tools=tools if tools else None,
                 **params,
             ):
                 if chunk.thinking:
+                    sa_thinking += chunk.thinking
                     yield SubAgentThinking(content=chunk.thinking)
 
                 if chunk.content:
@@ -231,6 +256,15 @@ class Chat:
 
                 if chunk.tool_calls:
                     sa_tool_calls = chunk.tool_calls
+
+            logger.info(
+                "run_subagent iter=%d: content_len=%d thinking_len=%d tool_calls=%d",
+                iteration, len(full_content), len(sa_thinking), len(sa_tool_calls),
+            )
+            if full_content:
+                logger.debug("run_subagent iter=%d content=%r", iteration, full_content[:1500])
+            if sa_thinking:
+                logger.debug("run_subagent iter=%d thinking=%r", iteration, sa_thinking[:1500])
 
             if sa_tool_calls:
                 # Build assistant message for sub-agent history
@@ -257,7 +291,9 @@ class Chat:
                             subagent._messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
                             continue
 
+                    logger.info("run_subagent tool: name=%s args=%s", tc["name"], summarize(args, max_chars=400))
                     result = await mcp_bridge.call_tool(tc["name"], args)
+                    logger.debug("run_subagent tool_result: name=%s result=%r", tc["name"], str(result)[:600])
                     yield SubAgentToolCall(name=tc["name"], arguments=args, result=result)
                     subagent._messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
                 continue
@@ -285,6 +321,12 @@ class Chat:
         image_url: str | None = None,
     ) -> AsyncGenerator[ThinkingChunk | ContentChunk | ToolCall | SubAgentStart | ApprovalRequest | StreamDone | UsageInfo, None]:
         """Send a user message and yield chunks. Coordinator delegates to sub-agents."""
+        logger.info(
+            "send: user_message=%r len=%d image=%s thinking=%s n_messages=%d",
+            user_message[:300], len(user_message),
+            "yes" if image_url else "no",
+            thinking, len(self._messages),
+        )
         # Rebuild provider each turn so settings changes take effect without WS reconnect
         self._settings = get_settings()
         self._provider = build_provider(self._settings.chat, self._settings.api_keys)
@@ -311,13 +353,19 @@ class Chat:
             "max_tokens": self._settings.chat.max_tokens,
             "num_ctx": self._settings.chat.num_ctx,
         }
+        logger.debug(
+            "send: provider=%s model=%s params=%s n_tools=%d",
+            self._settings.chat.provider, self._settings.chat.model, params,
+            len(tools) if tools else 0,
+        )
 
-        for _ in range(self._settings.agent.max_tool_iterations):
+        for iteration in range(self._settings.agent.max_tool_iterations):
             full_thinking = ""
             full_content = ""
             tool_calls_acc: list[dict] = []
             usage_acc: dict | None = None
 
+            logger.debug("send iter=%d: streaming from provider", iteration)
             async for chunk in self._provider.stream_chat(
                 messages=self._messages,
                 tools=tools,
@@ -337,6 +385,18 @@ class Chat:
 
                 if chunk.usage:
                     usage_acc = chunk.usage
+
+            logger.info(
+                "send iter=%d: content_len=%d thinking_len=%d tool_calls=%d usage=%s",
+                iteration, len(full_content), len(full_thinking), len(tool_calls_acc),
+                usage_acc or "<none>",
+            )
+            if full_content:
+                logger.debug("send iter=%d content=%r", iteration, full_content[:2000])
+            if full_thinking:
+                logger.debug("send iter=%d thinking=%r", iteration, full_thinking[:2000])
+            if tool_calls_acc:
+                logger.debug("send iter=%d tool_calls=%s", iteration, summarize(tool_calls_acc, max_chars=1500))
 
             if tool_calls_acc and mcp_bridge:
                 tc_list = []
@@ -368,6 +428,10 @@ class Chat:
                             or (queries[0] if isinstance(queries, list) and queries else "")
                             or json.dumps(args)
                         )
+                        logger.warning(
+                            "send: rewriting hallucinated category-as-tool call %r → delegate(tools=[%r])",
+                            original_cat, original_cat,
+                        )
                         args = {"task": task_text, "tools": [original_cat]}
                         tc = {"id": tc["id"], "name": "delegate"}
 
@@ -375,12 +439,14 @@ class Chat:
                     if tc["name"] == "delegate":
                         task_desc = args.get("task", "")
                         tool_cats = args.get("tools", [])
+                        logger.info("send: delegate task=%r tools=%s", task_desc[:300], tool_cats)
                         yield SubAgentStart(task=task_desc, tools=tool_cats)
 
                         final_result = ""
 
                         if "browser" in tool_cats:
                             # Browser sub-agent: DON'T block — yield a marker and let app.py run it in background
+                            logger.info("send: browser delegation — handing off to WS handler")
                             yield ToolCall(id=tc["id"], name="delegate_browser", arguments=args, result="[browser session started]")
                             self._messages.append({
                                 "role": "tool",
@@ -393,6 +459,7 @@ class Chat:
                                 if isinstance(progress, SubAgentDone):
                                     final_result = progress.result
                                 yield progress
+                        logger.info("send: delegate finished, result_len=%d", len(final_result))
 
                         yield ToolCall(id=tc["id"], name="delegate", arguments=args, result=final_result)
                         self._messages.append({
@@ -403,8 +470,10 @@ class Chat:
                         continue
 
                     # Handle get_current_time directly (no sub-agent needed)
+                    logger.info("send: direct tool call name=%s args=%s", tc["name"], summarize(args, max_chars=300))
                     tool_call = ToolCall(id=tc["id"], name=tc["name"], arguments=args)
                     tool_call.result = await mcp_bridge.call_tool(tc["name"], args)
+                    logger.debug("send: direct tool result name=%s result=%r", tc["name"], str(tool_call.result)[:600])
                     yield tool_call
                     self._messages.append({
                         "role": "tool",
@@ -427,6 +496,10 @@ class Chat:
                 prompt_tokens = len(str(self._messages)) // 4
                 completion_tokens = len(full_content) // 4
                 total_tokens = prompt_tokens + completion_tokens
+            logger.info(
+                "send: stream_done content_len=%d prompt_tokens=%d completion_tokens=%d total=%d",
+                len(full_content), prompt_tokens, completion_tokens, total_tokens,
+            )
             yield UsageInfo(
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
