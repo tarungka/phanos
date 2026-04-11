@@ -357,7 +357,9 @@ async def chat_ws(ws: WebSocket):
 
                 # Browser input: forward directly to BrowserStream (low latency)
                 if msg_type in ("browser_click", "browser_type", "browser_key", "browser_scroll", "browser_mouse_move"):
-                    stream = chat.active_browser_stream
+                    sid = current_session_id["id"]
+                    pb = browsers.get(sid) if sid else None
+                    stream = pb.stream if pb else None
                     if stream:
                         try:
                             if msg_type == "browser_click":
@@ -419,6 +421,7 @@ async def chat_ws(ws: WebSocket):
                 session = sessions.load_session(session_id)
                 if session:
                     current_session = session
+                    current_session_id["id"] = session.meta.id
                     chat = Chat()
                     chat._messages = list(session.messages)
                     await ws.send_text(json.dumps({
@@ -426,16 +429,41 @@ async def chat_ws(ws: WebSocket):
                         "session_id": session.meta.id,
                         "messages": session.messages,
                     }))
+                    # Surface panel state for this session
+                    pb = browsers.get(session.meta.id)
+                    if pb is not None:
+                        await ws.send_text(json.dumps({
+                            "type": "browser_panel_open",
+                            "session_id": session.meta.id,
+                            "last_frame": pb._last_frame.data if pb._last_frame else None,
+                        }))
+                    else:
+                        await ws.send_text(json.dumps({"type": "browser_panel_close"}))
                 continue
 
             # Handle new session creation
             if msg.get("type") == "new_session":
                 current_session = sessions.create_session(msg.get("title", "New conversation"))
+                current_session_id["id"] = current_session.meta.id
                 chat = Chat()
                 await ws.send_text(json.dumps({
                     "type": "session_created",
                     "session_id": current_session.meta.id,
                 }))
+                await ws.send_text(json.dumps({"type": "browser_panel_close"}))
+                continue
+
+            if msg.get("type") == "browser_close":
+                sid = current_session_id["id"]
+                if sid and sid in browsers:
+                    task = frame_forwarders.pop(sid, None)
+                    if task:
+                        task.cancel()
+                    try:
+                        await browsers.pop(sid).close()
+                    except Exception:
+                        pass
+                    await ws.send_text(json.dumps({"type": "browser_panel_close"}))
                 continue
 
             user_message = msg.get("message", "")
@@ -665,6 +693,15 @@ async def chat_ws(ws: WebSocket):
             current_session.messages = list(chat.messages)
             sessions.save_session(current_session)
     finally:
+        for sid, pb in list(browsers.items()):
+            task = frame_forwarders.pop(sid, None)
+            if task:
+                task.cancel()
+            try:
+                await pb.close()
+            except Exception:
+                pass
+        browsers.clear()
         receiver_task.cancel()
         try:
             await receiver_task
