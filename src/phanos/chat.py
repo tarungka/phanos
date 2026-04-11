@@ -285,7 +285,7 @@ class Chat:
                 BrowserLiveFrame, BrowserStreamReady, BrowserDone,
             )
 
-            async for event in run_browser_task(task=task, headless=True):
+            async for event in run_browser_task(task=task):
                 if isinstance(event, BrowserStreamReady):
                     self.active_browser_stream = event.stream
                 elif isinstance(event, BrowserLiveFrame):
