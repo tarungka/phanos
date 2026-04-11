@@ -28,6 +28,7 @@ from phanos.chat import (
 from phanos.mcp_bridge import MCPBridge
 from phanos import sessions
 from phanos.settings import get_settings, save_settings, set_global
+from phanos.browser_agent import PersistentBrowser, BrowserBusyError, BrowserStep, BrowserLog, BrowserDone
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent.parent / "frontend" / "dist"
 LEGACY_STATIC = Path(__file__).parent / "static"
@@ -292,6 +293,46 @@ async def chat_ws(ws: WebSocket):
 
     # Queue for chat messages (non-browser-input)
     incoming: asyncio.Queue[dict | None] = asyncio.Queue()
+
+    # Per-session persistent browsers. Kept alive across chat-to-chat navigation
+    # within the SPA; torn down in the WS finally block on tab close.
+    browsers: dict[str, PersistentBrowser] = {}
+    # Session currently shown to the user — used for browser-input routing
+    current_session_id: dict[str, str | None] = {"id": None}
+    # Frame-forwarder tasks, one per PersistentBrowser
+    frame_forwarders: dict[str, asyncio.Task] = {}
+
+    async def _forward_frames(pb: PersistentBrowser):
+        """Forward frames from a PersistentBrowser's queue to the WS, but only
+        when the panel's session is the currently-visible one."""
+        while True:
+            frame = await pb.frame_queue.get()
+            if frame is None:
+                break
+            if current_session_id["id"] != pb.session_id:
+                continue  # user is viewing a different chat — don't send
+            try:
+                await ws.send_text(json.dumps({
+                    "type": "browser_panel_frame",
+                    "data": frame.data,
+                    "timestamp": frame.timestamp,
+                }))
+            except Exception:
+                break
+
+    async def _ensure_browser(session_id: str) -> PersistentBrowser:
+        pb = browsers.get(session_id)
+        if pb is None:
+            pb = await PersistentBrowser.create(session_id)
+            browsers[session_id] = pb
+            frame_forwarders[session_id] = asyncio.create_task(_forward_frames(pb))
+        await ws.send_text(json.dumps({
+            "type": "browser_panel_open",
+            "session_id": session_id,
+            "last_frame": pb._last_frame.data if pb._last_frame else None,
+        }))
+        return pb
+
     # Event for approval responses
     approval_event = asyncio.Event()
     approval_result: dict = {"approved": False}
