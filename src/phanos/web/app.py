@@ -37,7 +37,8 @@ bridge = MCPBridge()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await bridge.connect()
+    s = get_settings()
+    await bridge.connect(enabled=set(s.mcp.enabled))
     yield
     await bridge.disconnect()
 
@@ -87,7 +88,38 @@ async def api_post_settings(patch: dict):
         s.active_preset = patch["active_preset"]
     save_settings(s)
     s.notify()
+    # Hot-reconnect is attempted; if anyio cancel-scope constraints prevent it
+    # (e.g. the stdio_client contexts were created in the lifespan task), we log
+    # a warning and skip — the user must restart the server for MCP changes.
+    if "mcp" in patch:
+        try:
+            await bridge.reconnect(set(s.mcp.enabled))
+            logger.info("MCP bridge reconnected with enabled=%s", s.mcp.enabled)
+        except Exception:
+            logger.warning(
+                "MCP hot-reconnect failed (anyio cancel-scope limitation) — "
+                "restart the server for MCP changes to take effect"
+            )
     return await api_get_settings()
+
+
+@app.get("/api/mcp/servers")
+async def api_mcp_servers():
+    config_path = Path("mcp_servers.json")
+    if not config_path.exists():
+        return {"servers": []}
+    try:
+        raw = json.loads(config_path.read_text())
+    except Exception:
+        return {"servers": []}
+    all_names = list(raw.get("mcpServers", {}).keys())
+    s = get_settings()
+    return {
+        "servers": [
+            {"name": n, "enabled": n in s.mcp.enabled}
+            for n in all_names
+        ]
+    }
 
 
 @app.get("/api/models/ollama")
