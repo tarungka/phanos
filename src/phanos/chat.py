@@ -1,4 +1,4 @@
-"""Core chat logic — manages conversation and streams responses from Ollama."""
+"""Core chat logic — manages conversation and streams responses via LLMProvider."""
 
 from __future__ import annotations
 
@@ -7,18 +7,12 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from openai import AsyncOpenAI
-
+from phanos.providers import build_provider
+from phanos.providers.base import ChatChunk  # noqa: F401 — re-exported for callers
+from phanos.settings import Settings, get_settings
 from phanos.config import (
-    COMPACTION_THRESHOLD,
-    CONTEXT_WINDOW_SIZE,
-    DEFAULT_SYSTEM_PROMPT,
     DELEGATE_TOOL_DEFINITION,
     FILESYSTEM_WRITE_KEYWORDS,
-    MAX_TOOL_ITERATIONS,
-    NUM_CTX,
-    MODEL_NAME,
-    OLLAMA_BASE_URL,
     SUBAGENT_SERVER_MAP,
     SUBAGENT_SYSTEM_PROMPT,
 )
@@ -138,13 +132,20 @@ def _is_write_tool(tool_name: str) -> bool:
 
 
 class Chat:
-    """Manages a conversation with a local LLM via Ollama's OpenAI-compatible API."""
+    """Manages a conversation with an LLM via the configured LLMProvider."""
 
-    def __init__(self, system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> None:
-        self._client = AsyncOpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
-        self._messages: list[dict] = [{"role": "system", "content": system_prompt}]
+    def __init__(self, system_prompt: str | None = None, settings: Settings | None = None) -> None:
+        self._settings = settings or get_settings()
+        self._provider = build_provider(self._settings.chat, self._settings.api_keys)
+        effective_prompt = system_prompt if system_prompt is not None else self._settings.chat.system_prompt
+        self._messages: list[dict] = [{"role": "system", "content": effective_prompt}]
         self.active_browser_stream = None  # Set by run_browser_subagent for input forwarding
         self._browser_running = False  # Guard against multiple simultaneous browser sessions
+
+    def reload_settings(self) -> None:
+        """Re-read live settings and rebuild the provider."""
+        self._settings = get_settings()
+        self._provider = build_provider(self._settings.chat, self._settings.api_keys)
 
     @property
     def messages(self) -> list[dict]:
@@ -179,7 +180,7 @@ class Chat:
         approve_tool: Callable[[ApprovalRequest], Awaitable[bool]] | None = None,
     ) -> AsyncGenerator[SubAgentThinking | SubAgentToolCall | SubAgentDone, None]:
         """Run a sub-agent with fresh context. Yields progress events."""
-        subagent = Chat(system_prompt=SUBAGENT_SYSTEM_PROMPT)
+        subagent = Chat(system_prompt=SUBAGENT_SYSTEM_PROMPT, settings=self._settings)
 
         # Dynamically discover tools from MCP servers mapped to requested categories
         tools = []
@@ -206,66 +207,46 @@ class Chat:
 
         subagent._messages.append({"role": "user", "content": task})
 
-        for _ in range(MAX_TOOL_ITERATIONS):
-            # Stream so we can capture thinking tokens
-            kwargs: dict = {
-                "model": MODEL_NAME,
-                "messages": subagent._messages,
-                "stream": True,
-                "extra_body": {"num_ctx": NUM_CTX},
-            }
-            if tools:
-                kwargs["tools"] = tools
+        params = {
+            "model": self._settings.chat.model,
+            "temperature": self._settings.chat.temperature,
+            "top_p": self._settings.chat.top_p,
+            "max_tokens": self._settings.chat.max_tokens,
+            "num_ctx": self._settings.chat.num_ctx,
+        }
 
-            stream = await subagent._client.chat.completions.create(**kwargs)
-
+        for _ in range(self._settings.agent.max_tool_iterations):
             full_content = ""
-            sa_tool_calls: dict[int, dict] = {}
+            sa_tool_calls: list[dict] = []
 
-            async for chunk in stream:
-                if not chunk.choices:
-                    continue
-                delta = chunk.choices[0].delta
+            async for chunk in subagent._provider.stream_chat(
+                messages=subagent._messages,
+                tools=tools if tools else None,
+                **params,
+            ):
+                if chunk.thinking:
+                    yield SubAgentThinking(content=chunk.thinking)
 
-                # Stream thinking tokens
-                reasoning = None
-                if hasattr(delta, "model_extra") and delta.model_extra:
-                    reasoning = delta.model_extra.get("reasoning")
-                if reasoning:
-                    yield SubAgentThinking(content=reasoning)
+                if chunk.content:
+                    full_content += chunk.content
 
-                if delta.content:
-                    full_content += delta.content
-
-                # Accumulate tool calls
-                if delta.tool_calls:
-                    for tc_delta in delta.tool_calls:
-                        idx = tc_delta.index
-                        if idx not in sa_tool_calls:
-                            sa_tool_calls[idx] = {"id": tc_delta.id or "", "name": "", "arguments_str": ""}
-                        if tc_delta.id:
-                            sa_tool_calls[idx]["id"] = tc_delta.id
-                        if tc_delta.function:
-                            if tc_delta.function.name:
-                                sa_tool_calls[idx]["name"] = tc_delta.function.name
-                            if tc_delta.function.arguments:
-                                sa_tool_calls[idx]["arguments_str"] += tc_delta.function.arguments
+                if chunk.tool_calls:
+                    sa_tool_calls = chunk.tool_calls
 
             if sa_tool_calls:
                 # Build assistant message for sub-agent history
                 tc_list = []
-                for idx in sorted(sa_tool_calls.keys()):
-                    tc = sa_tool_calls[idx]
+                for tc in sa_tool_calls:
                     tc_list.append({
                         "id": tc["id"], "type": "function",
-                        "function": {"name": tc["name"], "arguments": tc["arguments_str"]},
+                        "function": {"name": tc["name"], "arguments": tc.get("arguments", "")},
                     })
                 subagent._messages.append({"role": "assistant", "content": full_content or None, "tool_calls": tc_list})
 
                 # Execute each tool and yield progress
-                for idx in sorted(sa_tool_calls.keys()):
-                    tc = sa_tool_calls[idx]
-                    args = json.loads(tc["arguments_str"]) if tc["arguments_str"] else {}
+                for tc in sa_tool_calls:
+                    args_raw = tc.get("arguments", "")
+                    args = json.loads(args_raw) if isinstance(args_raw, str) and args_raw else (args_raw if isinstance(args_raw, dict) else {})
 
                     # Check approval for write tools
                     if approve_tool and _is_write_tool(tc["name"]):
@@ -351,76 +332,49 @@ class Chat:
         # Coordinator gets only delegate + get_current_time (1-2 tools)
         tools = self._get_coordinator_tools(mcp_bridge) if mcp_bridge and mcp_bridge.has_tools else None
 
-        for _ in range(MAX_TOOL_ITERATIONS):
-            kwargs: dict = {
-                "model": MODEL_NAME,
-                "messages": self._messages,
-                "stream": True,
-                "stream_options": {"include_usage": True},
-            }
-            if tools:
-                kwargs["tools"] = tools
-            extra_body: dict = {"num_ctx": NUM_CTX}
-            # Coordinator should NOT use deep thinking — it just picks tools and delegates.
-            # Thinking wastes 5+ minutes on simple routing decisions.
-            # Sub-agents handle the actual reasoning.
-            kwargs["extra_body"] = extra_body
+        params = {
+            "model": self._settings.chat.model,
+            "temperature": self._settings.chat.temperature,
+            "top_p": self._settings.chat.top_p,
+            "max_tokens": self._settings.chat.max_tokens,
+            "num_ctx": self._settings.chat.num_ctx,
+        }
 
-            stream = await self._client.chat.completions.create(**kwargs)
-
+        for _ in range(self._settings.agent.max_tool_iterations):
             full_thinking = ""
             full_content = ""
-            tool_calls_acc: dict[int, dict] = {}
-            last_usage = None
+            tool_calls_acc: list[dict] = []
 
-            async for chunk in stream:
-                if chunk.usage:
-                    last_usage = chunk.usage
-                if not chunk.choices:
-                    continue
-                delta = chunk.choices[0].delta
+            async for chunk in self._provider.stream_chat(
+                messages=self._messages,
+                tools=tools,
+                **params,
+            ):
+                if chunk.thinking:
+                    full_thinking += chunk.thinking
+                    yield ThinkingChunk(content=chunk.thinking)
 
-                reasoning = None
-                if hasattr(delta, "model_extra") and delta.model_extra:
-                    reasoning = delta.model_extra.get("reasoning")
+                if chunk.content:
+                    full_content += chunk.content
+                    yield ContentChunk(content=chunk.content)
 
-                if reasoning:
-                    full_thinking += reasoning
-                    yield ThinkingChunk(content=reasoning)
-
-                if delta.content:
-                    full_content += delta.content
-                    yield ContentChunk(content=delta.content)
-
-                if delta.tool_calls:
-                    for tc_delta in delta.tool_calls:
-                        idx = tc_delta.index
-                        if idx not in tool_calls_acc:
-                            tool_calls_acc[idx] = {"id": tc_delta.id or "", "name": "", "arguments_str": ""}
-                        if tc_delta.id:
-                            tool_calls_acc[idx]["id"] = tc_delta.id
-                        if tc_delta.function:
-                            if tc_delta.function.name:
-                                tool_calls_acc[idx]["name"] = tc_delta.function.name
-                            if tc_delta.function.arguments:
-                                tool_calls_acc[idx]["arguments_str"] += tc_delta.function.arguments
+                if chunk.tool_calls:
+                    tool_calls_acc = chunk.tool_calls
 
             if tool_calls_acc and mcp_bridge:
                 tc_list = []
-                for idx in sorted(tool_calls_acc.keys()):
-                    tc = tool_calls_acc[idx]
+                for tc in tool_calls_acc:
                     tc_list.append({
                         "id": tc["id"],
                         "type": "function",
-                        "function": {"name": tc["name"], "arguments": tc["arguments_str"]},
+                        "function": {"name": tc["name"], "arguments": tc.get("arguments", "")},
                     })
 
                 self._messages.append({"role": "assistant", "content": full_content or None, "tool_calls": tc_list})
 
-                for idx in sorted(tool_calls_acc.keys()):
-                    tc = tool_calls_acc[idx]
-                    args_str = tc["arguments_str"]
-                    args = json.loads(args_str) if args_str else {}
+                for tc in tool_calls_acc:
+                    args_raw = tc.get("arguments", "")
+                    args = json.loads(args_raw) if isinstance(args_raw, str) and args_raw else (args_raw if isinstance(args_raw, dict) else {})
 
                     # Handle delegate tool — spawn sub-agent with streaming progress
                     if tc["name"] == "delegate":
@@ -468,17 +422,16 @@ class Chat:
             # No tool calls — final response
             self._messages.append({"role": "assistant", "content": full_content})
             yield StreamDone()
-            if last_usage:
-                yield UsageInfo(
-                    prompt_tokens=last_usage.prompt_tokens,
-                    completion_tokens=last_usage.completion_tokens,
-                    total_tokens=last_usage.total_tokens,
-                    context_window=CONTEXT_WINDOW_SIZE,
-                )
+            yield UsageInfo(
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                context_window=self._settings.chat.num_ctx,
+            )
             break
 
     def needs_compaction(self, prompt_tokens: int) -> bool:
-        return prompt_tokens > CONTEXT_WINDOW_SIZE * COMPACTION_THRESHOLD
+        return prompt_tokens > self._settings.chat.num_ctx * self._settings.agent.compaction_threshold
 
     async def compact(self) -> tuple[str, int]:
         """Summarize old messages to free context."""
@@ -504,13 +457,25 @@ class Chat:
             for m in old_messages if m.get("content")
         )
 
-        summary_response = await self._client.chat.completions.create(
-            model=MODEL_NAME,
-            messages=[{"role": "user", "content": f"Summarize this conversation concisely in 2-3 paragraphs:\n\n{conversation_text}"}],
-            stream=False,
-        )
+        summary_messages = [{"role": "user", "content": f"Summarize this conversation concisely in 2-3 paragraphs:\n\n{conversation_text}"}]
+        params = {
+            "model": self._settings.chat.model,
+            "temperature": self._settings.chat.temperature,
+            "top_p": self._settings.chat.top_p,
+            "max_tokens": self._settings.chat.max_tokens,
+            "num_ctx": self._settings.chat.num_ctx,
+        }
 
-        summary = summary_response.choices[0].message.content or ""
+        summary_parts: list[str] = []
+        async for chunk in self._provider.stream_chat(
+            messages=summary_messages,
+            tools=None,
+            **params,
+        ):
+            if chunk.content:
+                summary_parts.append(chunk.content)
+
+        summary = "".join(summary_parts)
         tokens_saved = max(0, tokens_before - len(summary) // 4)
         self._messages = [system, {"role": "system", "content": f"[Previous conversation summary]\n{summary}"}, *recent_messages]
         return summary, tokens_saved
