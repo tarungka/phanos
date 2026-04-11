@@ -7,6 +7,8 @@ import { ApprovalDialog } from "./ApprovalDialog";
 import { Sidebar } from "@/components/Sidebar";
 import { SearchBar } from "./SearchBar";
 import { TimelinePanel } from "./TimelinePanel";
+import { BrowserPanel } from "./BrowserPanel";
+import { ResizableSplit } from "@/components/layout/ResizableSplit";
 import { useSearch } from "@/hooks/useSearch";
 import { useTimeline } from "@/hooks/useTimeline";
 import { Button } from "@/components/ui/button";
@@ -15,7 +17,7 @@ import { useTheme } from "next-themes";
 import { cn } from "@/lib/utils";
 
 export function ChatView() {
-  const { messages, sendMessage, stopMessage, clearChat, requestTools, status, isStreaming, tools, thinkingEnabled, setThinkingEnabled, tokenUsage, sessionId, sessionList, loadSession, newSession, deleteSession, pendingApproval, respondToApproval, sendBrowserInput, timelineSummaries } = useChat();
+  const { messages, sendMessage, stopMessage, clearChat, requestTools, status, isStreaming, tools, thinkingEnabled, setThinkingEnabled, tokenUsage, sessionId, sessionList, loadSession, newSession, deleteSession, pendingApproval, respondToApproval, sendBrowserInput, timelineSummaries, livePanel, closeBrowserPanel } = useChat();
   const { theme, setTheme } = useTheme();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -185,28 +187,45 @@ export function ChatView() {
           />
         )}
 
-        <MessageList
-          messages={messages}
-          searchQuery={searchOpen ? searchState.query : ""}
-          highlightMessageId={scrollToMessageId || searchState.currentMatchMessageId}
-          onSend={sendMessage}
-          onBrowserInput={sendBrowserInput}
-        />
+        <ResizableSplit
+          top={livePanel ? (
+            <BrowserPanel
+              sessionId={livePanel.sessionId}
+              liveFrame={livePanel.frame}
+              logs={livePanel.logs}
+              isBusy={livePanel.isBusy}
+              url={livePanel.url}
+              onBrowserInput={sendBrowserInput}
+              onClose={closeBrowserPanel}
+            />
+          ) : null}
+          bottom={
+            <>
+              <MessageList
+                messages={messages}
+                searchQuery={searchOpen ? searchState.query : ""}
+                highlightMessageId={scrollToMessageId || searchState.currentMatchMessageId}
+                onSend={sendMessage}
+                onBrowserInput={sendBrowserInput}
+              />
 
-        {pendingApproval && (
-          <ApprovalDialog
-            name={pendingApproval.name}
-            arguments={pendingApproval.arguments}
-            onApprove={() => respondToApproval(true)}
-            onDeny={() => respondToApproval(false)}
-          />
-        )}
+              {pendingApproval && (
+                <ApprovalDialog
+                  name={pendingApproval.name}
+                  arguments={pendingApproval.arguments}
+                  onApprove={() => respondToApproval(true)}
+                  onDeny={() => respondToApproval(false)}
+                />
+              )}
 
-        <ChatInput
-          onSend={sendMessage}
-          onStop={stopMessage}
-          isStreaming={isStreaming}
-          disabled={status !== "connected" || !!pendingApproval}
+              <ChatInput
+                onSend={sendMessage}
+                onStop={stopMessage}
+                isStreaming={isStreaming}
+                disabled={status !== "connected" || !!pendingApproval}
+              />
+            </>
+          }
         />
       </div>
       {timelineOpen && (
