@@ -43,8 +43,15 @@ class BrowserStream:
         # Enable page events and runtime for JS evaluation
         await self._send("Page.enable", {})
         await self._send("Runtime.enable", {})
+        await self._start_screencast()
 
-        # Start screencast
+        self._receive_task = asyncio.create_task(self._receive_loop())
+        logger.info("BrowserStream started — screencast active")
+
+    async def _start_screencast(self) -> None:
+        """(Re-)issue Page.startScreencast. Called on connect AND after every
+        cross-origin navigation, since Chrome silently drops the screencast
+        subscription on top-frame navigations to a different origin."""
         await self._send("Page.startScreencast", {
             "format": "jpeg",
             "quality": 50,
@@ -52,9 +59,6 @@ class BrowserStream:
             "maxHeight": 720,
             "everyNthFrame": 2,
         })
-
-        self._receive_task = asyncio.create_task(self._receive_loop())
-        logger.info("BrowserStream started — screencast active")
 
     async def stop(self):
         """Stop screencast and disconnect."""
@@ -217,8 +221,9 @@ class BrowserStream:
             try:
                 raw = await asyncio.wait_for(self._ws.recv(), timeout=5.0)
                 msg = json.loads(raw)
+                method = msg.get("method")
 
-                if msg.get("method") == "Page.screencastFrame":
+                if method == "Page.screencastFrame":
                     params = msg["params"]
                     # Acknowledge the frame (required to receive next one)
                     await self._send("Page.screencastFrameAck", {
@@ -238,6 +243,22 @@ class BrowserStream:
                         self._frame_queue.put_nowait(frame)
                     except asyncio.QueueFull:
                         pass
+                    continue
+
+                if method == "Page.frameNavigated":
+                    # When the top frame navigates (especially cross-origin)
+                    # Chrome silently kills our screencast. Re-issue it so
+                    # frames keep flowing on the new page.
+                    params = msg.get("params", {})
+                    frame_info = params.get("frame", {})
+                    if not frame_info.get("parentId"):  # top frame only
+                        url = frame_info.get("url", "")
+                        logger.debug("CDP top-frame navigated to %s — re-starting screencast", url[:120])
+                        try:
+                            await self._start_screencast()
+                        except Exception as e:
+                            logger.warning("CDP failed to re-start screencast after navigation: %s", e)
+                    continue
 
             except asyncio.TimeoutError:
                 continue
