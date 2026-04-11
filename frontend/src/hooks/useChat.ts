@@ -64,6 +64,7 @@ export function useChat() {
     logs: Array<{ message: string; level: string }>;
     isBusy: boolean;
     url?: string;
+    awaiting?: { reason: string; originalTask: string } | null;
   } | null>(null);
 
   const fetchSessions = useCallback(async () => {
@@ -437,12 +438,22 @@ export function useChat() {
       }
 
       case "browser_panel_open": {
-        setLivePanel({
+        setLivePanel((prev) => ({
           sessionId: msg.session_id,
-          frame: msg.last_frame ?? null,
-          logs: [],
+          frame: msg.last_frame ?? prev?.frame ?? null,
+          logs: prev && prev.sessionId === msg.session_id ? prev.logs : [],
           isBusy: false,
-        });
+          url: prev && prev.sessionId === msg.session_id ? prev.url : undefined,
+          awaiting: prev && prev.sessionId === msg.session_id ? prev.awaiting : null,
+        }));
+        break;
+      }
+      case "browser_panel_await": {
+        setLivePanel((prev) => prev ? {
+          ...prev,
+          isBusy: false,
+          awaiting: { reason: msg.reason, originalTask: msg.original_task },
+        } : prev);
         break;
       }
       case "browser_panel_frame": {
@@ -464,7 +475,12 @@ export function useChat() {
         break;
       }
       case "browser_panel_busy": {
-        setLivePanel((prev) => prev ? { ...prev, isBusy: msg.busy } : prev);
+        setLivePanel((prev) => prev ? {
+          ...prev,
+          isBusy: msg.busy,
+          // Starting a new agent run clears any paused-await state
+          awaiting: msg.busy ? null : prev.awaiting,
+        } : prev);
         break;
       }
       case "browser_panel_done": {
@@ -565,6 +581,25 @@ export function useChat() {
     wsRef.current?.sendRaw({ type: "browser_close" });
   }, []);
 
+  const resumeBrowserPanel = useCallback(() => {
+    // Clear the await banner optimistically and fire a continuation chat message.
+    // The coordinator will delegate a fresh browser run, which reuses the
+    // existing PersistentBrowser (Chrome is already in the post-OTP state).
+    setLivePanel((prev) => prev ? { ...prev, awaiting: null } : prev);
+    const originalTask = (livePanel as typeof livePanel)?.awaiting?.originalTask ?? "";
+    const resumeText = originalTask
+      ? `I've completed the verification step in the browser. Please continue the previous task: ${originalTask}`
+      : "I've completed the verification step in the browser. Please continue where you left off.";
+    setMessages((prev) => [
+      ...prev,
+      { id: nextId(), role: "user", content: resumeText },
+    ]);
+    setIsStreaming(true);
+    streamingIdRef.current = null;
+    sendTimeRef.current = Date.now();
+    wsRef.current?.send(resumeText, { thinking: thinkingEnabled });
+  }, [livePanel, thinkingEnabled]);
+
   const stopMessage = useCallback(() => {
     wsRef.current?.sendRaw({ type: "stop" });
   }, []);
@@ -601,6 +636,7 @@ export function useChat() {
     sendBrowserInput,
     livePanel,
     closeBrowserPanel,
+    resumeBrowserPanel,
     timelineSummaries,
   };
 }

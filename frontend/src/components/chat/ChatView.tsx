@@ -17,7 +17,7 @@ import { useTheme } from "next-themes";
 import { cn } from "@/lib/utils";
 
 export function ChatView() {
-  const { messages, sendMessage, stopMessage, clearChat, requestTools, status, isStreaming, tools, thinkingEnabled, setThinkingEnabled, tokenUsage, sessionId, sessionList, loadSession, newSession, deleteSession, pendingApproval, respondToApproval, sendBrowserInput, timelineSummaries, livePanel, closeBrowserPanel } = useChat();
+  const { messages, sendMessage, stopMessage, clearChat, requestTools, status, isStreaming, tools, thinkingEnabled, setThinkingEnabled, tokenUsage, sessionId, sessionList, loadSession, newSession, deleteSession, pendingApproval, respondToApproval, sendBrowserInput, timelineSummaries, livePanel, closeBrowserPanel, resumeBrowserPanel } = useChat();
   const { theme, setTheme } = useTheme();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -195,8 +195,10 @@ export function ChatView() {
               logs={livePanel.logs}
               isBusy={livePanel.isBusy}
               url={livePanel.url}
+              awaiting={livePanel.awaiting}
               onBrowserInput={sendBrowserInput}
               onClose={closeBrowserPanel}
+              onResume={resumeBrowserPanel}
             />
           ) : null}
           bottom={
