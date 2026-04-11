@@ -59,6 +59,13 @@ class OpenAICompatProvider:
             delta = chunk.choices[0].delta
             finish = chunk.choices[0].finish_reason
 
+            # Ollama / DeepSeek-style reasoning lives on delta.model_extra["reasoning"]
+            reasoning = None
+            if hasattr(delta, "model_extra") and delta.model_extra:
+                reasoning = delta.model_extra.get("reasoning")
+            if reasoning:
+                yield ChatChunk(thinking=reasoning)
+
             if delta.content:
                 yield ChatChunk(content=delta.content)
 
