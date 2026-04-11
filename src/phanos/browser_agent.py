@@ -59,6 +59,97 @@ class BrowserStreamReady:
     stream: BrowserStream  # reference for input forwarding
 
 
+class BrowserBusyError(RuntimeError):
+    """Raised when a second agent tries to run against a PersistentBrowser that is already executing one."""
+
+
+class PersistentBrowser:
+    """A long-lived Chrome + CDP screencast owned per chat session.
+
+    Unlike the legacy run_browser_task generator, Chrome stays alive after an
+    agent run completes. The caller owns explicit create() / close() lifecycle.
+    """
+
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self.chrome_proc: asyncio.subprocess.Process | None = None
+        self.cdp_http: str = ""
+        self.page_ws_url: str = ""
+        self.stream: BrowserStream | None = None
+        self._busy: bool = False
+        self._frame_task: asyncio.Task | None = None
+        self._last_frame: BrowserFrame | None = None
+        self.frame_queue: asyncio.Queue = asyncio.Queue(maxsize=4)
+        self._closed = False
+        self._chrome_port: int = 0
+
+    @classmethod
+    async def create(cls, session_id: str) -> "PersistentBrowser":
+        """Start Chrome + CDP screencast. Returns a ready-to-use instance."""
+        pb = cls(session_id)
+        pb._chrome_port = _allocate_chrome_port()
+        pb.chrome_proc, pb.cdp_http = await _start_chrome(pb._chrome_port, headless=get_settings().browser.headless)
+        pb.page_ws_url = await _get_page_ws_url(pb.cdp_http)
+        pb.stream = BrowserStream(pb.page_ws_url)
+        await pb.stream.start()
+
+        async def _drain():
+            while True:
+                frame = await pb.stream.get_frame()  # type: ignore[union-attr]
+                if frame is None:
+                    break
+                pb._last_frame = frame
+                if pb.frame_queue.full():
+                    try:
+                        pb.frame_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    pb.frame_queue.put_nowait(frame)
+                except asyncio.QueueFull:
+                    pass
+
+        pb._frame_task = asyncio.create_task(_drain())
+        logger.info("PersistentBrowser created for session %s on port %d", session_id, pb._chrome_port)
+        return pb
+
+    async def close(self) -> None:
+        """Tear down Chrome + stream. Idempotent."""
+        if self._closed:
+            return
+        self._closed = True
+
+        if self._frame_task:
+            self._frame_task.cancel()
+            try:
+                await self._frame_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        if self.stream:
+            try:
+                await self.stream.stop()
+            except Exception:
+                pass
+
+        if self.chrome_proc:
+            try:
+                self.chrome_proc.terminate()
+                await asyncio.wait_for(self.chrome_proc.wait(), timeout=5)
+            except Exception:
+                try:
+                    self.chrome_proc.kill()
+                except Exception:
+                    pass
+
+        _used_ports.discard(self._chrome_port)
+        try:
+            self.frame_queue.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
+        logger.info("PersistentBrowser closed for session %s", self.session_id)
+
+
 def _save_screenshot(b64_data: str, session_id: str, step: int) -> str:
     SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
     filename = f"{session_id}_step{step}.jpg"
@@ -181,6 +272,18 @@ async def _find_chrome_binary() -> str:
 
 
 _used_ports: set[int] = set()
+
+
+def _allocate_chrome_port(start: int = 9222) -> int:
+    """Pick a free port in the 9222-9322 range, avoiding already-used ports."""
+    port = start
+    while port in _used_ports:
+        port += 1
+        if port > start + 100:
+            raise RuntimeError("No free Chrome debug ports available")
+    _used_ports.add(port)
+    return port
+
 
 async def _start_chrome(port: int = 9222, headless: bool = True) -> tuple[asyncio.subprocess.Process, str]:
     """Start Chrome with remote debugging and return (process, cdp_url)."""
