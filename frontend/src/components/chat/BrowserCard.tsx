@@ -72,7 +72,23 @@ export function BrowserCard({ screenshots, isBrowsing, logs, liveFrame, onBrowse
   const handleCanvasClick = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!userControl || !onBrowserInput) return;
     const coords = mapCoords(e);
-    if (coords) onBrowserInput({ type: "browser_click", ...coords });
+    if (coords) {
+      // Send mouse move first — many elements need hover before click registers
+      onBrowserInput({ type: "browser_mouse_move", ...coords });
+      onBrowserInput({ type: "browser_click", ...coords });
+    }
+    canvasRef.current?.focus();
+  }, [userControl, onBrowserInput, mapCoords]);
+
+  // Throttled mouse move for hover events
+  const lastMoveRef = useRef(0);
+  const handleCanvasMouseMove = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!userControl || !onBrowserInput) return;
+    const now = Date.now();
+    if (now - lastMoveRef.current < 80) return;
+    lastMoveRef.current = now;
+    const coords = mapCoords(e);
+    if (coords) onBrowserInput({ type: "browser_mouse_move", ...coords });
   }, [userControl, onBrowserInput, mapCoords]);
 
   const handleCanvasScroll = useCallback((e: React.WheelEvent<HTMLCanvasElement>) => {
@@ -150,11 +166,12 @@ export function BrowserCard({ screenshots, isBrowsing, logs, liveFrame, onBrowse
             ref={canvasRef}
             tabIndex={0}
             onClick={handleCanvasClick}
+            onMouseMove={handleCanvasMouseMove}
             onWheel={handleCanvasScroll}
             onKeyDown={handleKeyDown}
             className={cn(
               "w-full outline-none",
-              userControl ? "cursor-crosshair" : "cursor-default"
+              userControl ? "cursor-default" : "cursor-default"
             )}
             style={{ maxHeight: "500px", aspectRatio: "1280/720" }}
           />

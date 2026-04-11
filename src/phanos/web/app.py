@@ -86,6 +86,74 @@ async def api_screenshot(filename: str):
     return {"error": "not found"}
 
 
+@app.get("/api/sessions/{session_id}/log")
+async def api_session_log(session_id: str):
+    """Human-readable log of a chat session for debugging."""
+    from fastapi.responses import PlainTextResponse
+    session = sessions.load_session(session_id)
+    if not session:
+        return PlainTextResponse(f"Session {session_id} not found", status_code=404)
+
+    lines = []
+    lines.append(f"=== Session: {session.meta.title} ===")
+    lines.append(f"ID: {session.meta.id}")
+    lines.append(f"Messages: {session.meta.message_count}")
+    lines.append(f"Created: {session.meta.created_at}")
+    lines.append(f"Updated: {session.meta.updated_at}")
+    lines.append("=" * 60)
+    lines.append("")
+
+    for i, m in enumerate(session.messages):
+        role = m.get("role", "?").upper()
+        content = m.get("content")
+
+        # Format multimodal content
+        if isinstance(content, list):
+            text_parts = [p.get("text", "") for p in content if p.get("type") == "text"]
+            has_image = any(p.get("type") == "image_url" for p in content)
+            content = " ".join(text_parts)
+            if has_image:
+                content += " [+image]"
+
+        # Tool calls
+        tool_calls = m.get("tool_calls")
+        if tool_calls:
+            lines.append(f"[{i}] {role}:")
+            if content:
+                lines.append(f"  Content: {content}")
+            for tc in tool_calls:
+                fn = tc.get("function", {})
+                name = fn.get("name", "?")
+                args = fn.get("arguments", "")
+                # Parse args for readability
+                try:
+                    parsed = json.loads(args) if isinstance(args, str) else args
+                    args_str = json.dumps(parsed, indent=4)
+                except Exception:
+                    args_str = str(args)
+                lines.append(f"  -> TOOL CALL: {name}()")
+                lines.append(f"     Args: {args_str}")
+            lines.append("")
+            continue
+
+        # Tool results
+        tool_call_id = m.get("tool_call_id")
+        if tool_call_id:
+            truncated = (content or "")[:500]
+            lines.append(f"[{i}] TOOL RESULT (id={tool_call_id}):")
+            lines.append(f"  {truncated}")
+            lines.append("")
+            continue
+
+        # Regular message
+        truncated = (content or "")[:1000]
+        lines.append(f"[{i}] {role}:")
+        lines.append(f"  {truncated}")
+        lines.append("")
+
+    return PlainTextResponse("\n".join(lines))
+
+
 
 # --- WebSocket chat ---
 
@@ -196,6 +264,8 @@ async def chat_ws(ws: WebSocket):
             if not user_message:
                 continue
 
+            user_image = msg.get("image")  # data URL like "data:image/jpeg;base64,..."
+
             if user_message == "/clear":
                 chat.clear()
                 if current_session:
@@ -217,6 +287,7 @@ async def chat_ws(ws: WebSocket):
                     mcp_bridge=bridge,
                     thinking=thinking_enabled,
                     approve_tool=approve_tool,
+                    image_url=user_image,
                 ):
                     if isinstance(item, ThinkingChunk):
                         await ws.send_text(json.dumps({
@@ -279,8 +350,9 @@ async def chat_ws(ws: WebSocket):
                         if item.name == "delegate_browser":
                             # Start browser sub-agent in BACKGROUND — don't block chat
                             task_desc = item.arguments.get("task", "")
+                            browser_tool_call_id = item.id
 
-                            async def run_browser_bg(task: str):
+                            async def run_browser_bg(task: str, tool_call_id: str):
                                 try:
                                     async for progress in chat.run_browser_subagent(task):
                                         if isinstance(progress, SubAgentScreenshot):
@@ -306,10 +378,20 @@ async def chat_ws(ws: WebSocket):
                                                 "level": progress.level,
                                             }))
                                         elif isinstance(progress, SubAgentDone):
+                                            # Inject browser result back into chat history
+                                            # so the coordinator has real data for follow-up questions
+                                            for m in chat.messages:
+                                                if m.get("role") == "tool" and m.get("tool_call_id") == tool_call_id:
+                                                    m["content"] = f"[Browser result]: {progress.result}"
+                                                    break
                                             await ws.send_text(json.dumps({
                                                 "type": "subagent_done",
                                                 "result": progress.result[:2000],
                                             }))
+                                            # Persist updated result to session
+                                            if current_session:
+                                                current_session.messages = list(chat.messages)
+                                                sessions.save_session(current_session)
                                 except Exception as e:
                                     logger.exception("Background browser agent error")
                                     await ws.send_text(json.dumps({
@@ -317,7 +399,7 @@ async def chat_ws(ws: WebSocket):
                                         "content": f"Browser agent error: {e}",
                                     }))
 
-                            asyncio.create_task(run_browser_bg(task_desc))
+                            asyncio.create_task(run_browser_bg(task_desc, browser_tool_call_id))
                             # Send the start signal but DON'T block
                             await ws.send_text(json.dumps({
                                 "type": "tool_call",

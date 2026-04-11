@@ -2,7 +2,7 @@
 
 A local LLM chatbot with MCP tool integration and browser automation — powered by [Ollama](https://ollama.com).
 
-Phanos runs conversations with Qwen3:14B locally while delegating tasks to specialized sub-agents equipped with [Model Context Protocol](https://modelcontextprotocol.io/) tools. Browser automation runs via [browser-use](https://github.com/browser-use/browser-use) with live screencast streaming. Your data stays local — only external MCP servers (search, GitHub, Slack) make outbound requests.
+Phanos runs conversations with Gemma4:26B locally while delegating tasks to specialized sub-agents equipped with [Model Context Protocol](https://modelcontextprotocol.io/) tools. Browser automation runs via [browser-use](https://github.com/browser-use/browser-use) with live screencast streaming. Your data stays local — only external MCP servers (search, GitHub, Slack) make outbound requests.
 
 ## Features
 
@@ -22,7 +22,7 @@ User Input (Web UI / CLI)
   │
   ▼
 ┌───────────────────────────────┐
-│       Coordinator Agent       │  Qwen3:14B via Ollama
+│       Coordinator Agent       │  Gemma4:26B via Ollama
 │     (delegate tool only)      │
 └──────────┬──────────┬─────────┘
            │          │
@@ -43,14 +43,14 @@ User Input (Web UI / CLI)
 
 MCP sub-agents get tools dynamically from `SUBAGENT_SERVER_MAP` — categories like `filesystem`, `fetch`, `git` map to MCP server names, and tools are listed at runtime. The read-only `filesystem` category automatically filters out write operations.
 
-The browser sub-agent runs separately via `browser-use` (not MCP). It uses OpenAI's `gpt-4o-mini` for structured output and streams live CDP frames + screenshots to the frontend.
+The browser sub-agent runs separately via `browser-use` (not MCP). It uses OpenAI's `gpt-4o` for structured output and streams live CDP frames + screenshots to the frontend.
 
 ## Tech Stack
 
 | Layer | Technology |
 |-------|-----------|
-| Chat LLM | Qwen3:14B via Ollama (OpenAI-compatible API) |
-| Browser LLM | OpenAI gpt-4o-mini (configurable via `BROWSER_MODEL`) |
+| Chat LLM | Gemma4:26B via Ollama (OpenAI-compatible API) |
+| Browser LLM | OpenAI gpt-4o (configurable via `BROWSER_MODEL`) |
 | Backend | Python 3.10+, FastAPI, uvicorn, asyncio |
 | Frontend | React 19, TypeScript, Vite, Tailwind CSS, shadcn/ui, Shiki |
 | Tools | MCP SDK (stdio transport) |
@@ -61,7 +61,7 @@ The browser sub-agent runs separately via `browser-use` (not MCP). It uses OpenA
 
 - **Python 3.10+**
 - **Node.js** (for frontend and npx-based MCP servers)
-- **Ollama** with `qwen3:14b` pulled
+- **Ollama** with `gemma4:26b` pulled
 - **uv / uvx** (for Python-based MCP servers)
 - **Chrome or Chromium** (for browser automation, optional)
 - **OpenAI API key** (for browser automation, optional)
@@ -70,8 +70,8 @@ The browser sub-agent runs separately via `browser-use` (not MCP). It uses OpenA
 
 | Variable | Purpose | Required |
 |----------|---------|----------|
-| `OPENAI_API_KEY` | Browser automation (gpt-4o-mini) | For browser features |
-| `BROWSER_MODEL` | Override browser LLM (default: `gpt-4o-mini`) | No |
+| `OPENAI_API_KEY` | Browser automation (gpt-4o) | For browser features |
+| `BROWSER_MODEL` | Override browser LLM (default: `gpt-4o`) | No |
 | `BRAVE_API_KEY` | Brave web search | For search |
 | `GITHUB_PERSONAL_ACCESS_TOKEN` | GitHub API access | For GitHub tools |
 | `SLACK_BOT_TOKEN` | Slack messaging | For Slack tools |
@@ -96,7 +96,7 @@ npm run build
 cd ..
 
 # Pull the model
-ollama pull qwen3:14b
+ollama pull gemma4:26b
 ```
 
 ## Usage

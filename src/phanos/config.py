@@ -3,13 +3,13 @@
 import os
 
 OLLAMA_BASE_URL = "http://localhost:11434/v1"
-MODEL_NAME = "qwen3:14b"
+MODEL_NAME = "gemma4:26b"
 
 # Browser agent uses OpenAI (structured output works reliably)
-BROWSER_MODEL = os.environ.get("BROWSER_MODEL", "gpt-4o-mini")
+BROWSER_MODEL = os.environ.get("BROWSER_MODEL", "gpt-4o")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
-DEFAULT_SYSTEM_PROMPT = """You are Phanos, a helpful assistant powered by Qwen3. Be concise and direct.
+DEFAULT_SYSTEM_PROMPT = """You are Phanos, a helpful assistant powered by Gemma 4. Be concise and direct.
 
 # How you work
 

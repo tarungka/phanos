@@ -27,6 +27,7 @@ export type ChatMessage = {
   browserLogs?: Array<{ message: string; level: string }>;
   isBrowsing?: boolean;
   browserLiveFrame?: string;
+  imagePreview?: string;
 };
 
 let msgId = 0;
@@ -253,7 +254,18 @@ export function useChat() {
           if (m.role === "system" || m.role === "tool") continue;
 
           if (m.role === "user") {
-            loaded.push({ id: nextId(), role: "user", content: m.content || "" });
+            // Handle multimodal messages (content can be array with text + image_url)
+            let userContent = "";
+            let userImage: string | undefined;
+            if (Array.isArray(m.content)) {
+              for (const part of m.content as Array<{type: string; text?: string; image_url?: {url: string}}>) {
+                if (part.type === "text") userContent += part.text || "";
+                if (part.type === "image_url") userImage = part.image_url?.url;
+              }
+            } else {
+              userContent = (m.content as string) || "";
+            }
+            loaded.push({ id: nextId(), role: "user", content: userContent, imagePreview: userImage });
           } else if (m.role === "assistant") {
             const chatMsg: ChatMessage = {
               id: nextId(),
@@ -454,19 +466,23 @@ export function useChat() {
   }, [sessionId, fetchSessions]);
 
   const sendMessage = useCallback(
-    (text: string) => {
+    (text: string, image?: { name: string; dataUrl: string }) => {
       if (!text.trim()) return;
       if (!sessionId) {
         wsRef.current?.sendRaw({ type: "new_session" });
       }
       setMessages((prev) => [
         ...prev,
-        { id: nextId(), role: "user", content: text },
+        { id: nextId(), role: "user", content: text, imagePreview: image?.dataUrl },
       ]);
       setIsStreaming(true);
       streamingIdRef.current = null;
       sendTimeRef.current = Date.now();
-      wsRef.current?.send(text, { thinking: thinkingEnabled });
+      if (image) {
+        wsRef.current?.sendRaw({ message: text, thinking: thinkingEnabled, image: image.dataUrl });
+      } else {
+        wsRef.current?.send(text, { thinking: thinkingEnabled });
+      }
     },
     [thinkingEnabled, sessionId]
   );

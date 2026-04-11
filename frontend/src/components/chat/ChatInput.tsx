@@ -1,26 +1,32 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import { Button } from "@/components/ui/button";
-import { ArrowUp, Paperclip, X, FileText } from "lucide-react";
+import { ArrowUp, Paperclip, X, FileText, ImageIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 type Props = {
-  onSend: (message: string, fileContent?: { name: string; content: string }) => void;
+  onSend: (message: string, image?: { name: string; dataUrl: string }) => void;
   disabled?: boolean;
 };
 
 export function ChatInput({ onSend, disabled }: Props) {
   const [value, setValue] = useState("");
-  const [attachedFile, setAttachedFile] = useState<{ name: string; content: string } | null>(null);
+  const [attachedFile, setAttachedFile] = useState<{ name: string; content: string; isImage?: boolean; dataUrl?: string } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleSend = useCallback(() => {
     const trimmed = value.trim();
     if ((!trimmed && !attachedFile) || disabled) return;
-    const msg = attachedFile
-      ? `${trimmed || "Summarize this file"}\n\n---\nFile: ${attachedFile.name}\n\`\`\`\n${attachedFile.content}\n\`\`\``
-      : trimmed;
-    onSend(msg);
+    if (attachedFile?.isImage && attachedFile.dataUrl) {
+      // Send image as multimodal content
+      const msg = trimmed || "What's in this image?";
+      onSend(msg, { name: attachedFile.name, dataUrl: attachedFile.dataUrl });
+    } else if (attachedFile) {
+      const msg = `${trimmed || "Summarize this file"}\n\n---\nFile: ${attachedFile.name}\n\`\`\`\n${attachedFile.content}\n\`\`\``;
+      onSend(msg);
+    } else {
+      onSend(trimmed);
+    }
     setValue("");
     setAttachedFile(null);
     if (textareaRef.current) {
@@ -52,13 +58,21 @@ export function ChatInput({ onSend, disabled }: Props) {
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    // Read as text (for code/text files)
-    const reader = new FileReader();
-    reader.onload = () => {
-      setAttachedFile({ name: file.name, content: reader.result as string });
-    };
-    reader.readAsText(file);
-    // Reset input so the same file can be re-selected
+    const isImage = file.type.startsWith("image/");
+    if (isImage) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = reader.result as string;
+        setAttachedFile({ name: file.name, content: `[Image: ${file.name}]`, isImage: true, dataUrl });
+      };
+      reader.readAsDataURL(file);
+    } else {
+      const reader = new FileReader();
+      reader.onload = () => {
+        setAttachedFile({ name: file.name, content: reader.result as string });
+      };
+      reader.readAsText(file);
+    }
     e.target.value = "";
   };
 
@@ -77,12 +91,16 @@ export function ChatInput({ onSend, disabled }: Props) {
           {/* Attached file preview */}
           {attachedFile && (
             <div className="mx-2 mb-2 flex items-center gap-2 rounded-lg border border-brand/20 bg-brand/5 px-3 py-2">
-              <FileText className="h-4 w-4 shrink-0 text-brand" />
+              {attachedFile.isImage
+                ? <ImageIcon className="h-4 w-4 shrink-0 text-brand" />
+                : <FileText className="h-4 w-4 shrink-0 text-brand" />}
               <span className="flex-1 truncate text-xs font-medium">{attachedFile.name}</span>
               <span className="text-xs text-muted-foreground">
-                {attachedFile.content.length > 999
-                  ? `${(attachedFile.content.length / 1000).toFixed(1)}K chars`
-                  : `${attachedFile.content.length} chars`}
+                {attachedFile.isImage
+                  ? "image"
+                  : attachedFile.content.length > 999
+                    ? `${(attachedFile.content.length / 1000).toFixed(1)}K chars`
+                    : `${attachedFile.content.length} chars`}
               </span>
               <button
                 onClick={() => setAttachedFile(null)}
@@ -110,7 +128,7 @@ export function ChatInput({ onSend, disabled }: Props) {
               type="file"
               className="hidden"
               onChange={handleFileSelect}
-              accept=".txt,.md,.py,.js,.ts,.tsx,.jsx,.json,.yaml,.yml,.toml,.csv,.xml,.html,.css,.sh,.bash,.go,.rs,.java,.c,.cpp,.h,.rb,.sql,.log,.env,.cfg,.ini,.conf"
+              accept=".txt,.md,.py,.js,.ts,.tsx,.jsx,.json,.yaml,.yml,.toml,.csv,.xml,.html,.css,.sh,.bash,.go,.rs,.java,.c,.cpp,.h,.rb,.sql,.log,.env,.cfg,.ini,.conf,image/*"
             />
 
             <textarea

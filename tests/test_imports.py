@@ -84,7 +84,7 @@ def test_browser_use_chatmodel():
     llm = ChatOpenAI(
         base_url="http://localhost:11434/v1",
         api_key="ollama",
-        model="qwen3:14b",
+        model="gemma4:26b",
         timeout=60.0,
         add_schema_to_system_prompt=True,
         dont_force_structured_output=True,

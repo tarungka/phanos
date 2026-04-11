@@ -137,6 +137,13 @@ export function MessageBubble({ message, searchQuery, isHighlighted, onBrowserIn
             >
               {isUser ? (
                 <div className="whitespace-pre-wrap break-words">
+                  {message.imagePreview && (
+                    <img
+                      src={message.imagePreview}
+                      alt="Attached"
+                      className="mb-2 max-h-48 rounded-lg object-contain"
+                    />
+                  )}
                   {highlightText(message.content ?? "", searchQuery ?? "")}
                 </div>
               ) : (

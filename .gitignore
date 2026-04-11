@@ -16,6 +16,7 @@ frontend/node_modules/
 frontend/dist/
 data/sessions/
 data/screenshots/
+data/chrome-profile/
 
 
 claude_src_map/

@@ -69,6 +69,15 @@ export function BrowserDebug() {
   const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const coords = mapCoords(e);
     if (coords) {
+      // Draw click indicator on canvas for debugging
+      const ctx = canvasRef.current?.getContext("2d");
+      if (ctx) {
+        ctx.beginPath();
+        ctx.arc(coords.x, coords.y, 8, 0, Math.PI * 2);
+        ctx.strokeStyle = "red";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
       // Move cursor first, then click — required for many interactive elements
       sendInput({ type: "browser_mouse_move", ...coords });
       sendInput({ type: "browser_click", ...coords });
@@ -132,8 +141,8 @@ export function BrowserDebug() {
           onMouseMove={handleMouseMove}
           onWheel={handleScroll}
           onKeyDown={handleKeyDown}
-          className="max-w-full max-h-full cursor-crosshair outline-none"
-          style={{ aspectRatio: "1280/720" }}
+          className="max-w-full max-h-full cursor-default outline-none"
+          style={{ aspectRatio: "1280/720", imageRendering: "auto" }}
         />
       </div>
     </div>

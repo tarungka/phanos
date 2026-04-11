@@ -18,6 +18,7 @@ from phanos.browser_stream import BrowserStream, BrowserFrame
 logger = logging.getLogger(__name__)
 
 SCREENSHOTS_DIR = Path("data/screenshots")
+CHROME_PROFILE_DIR = Path("data/chrome-profile")
 
 
 @dataclass
@@ -200,10 +201,15 @@ async def _start_chrome(port: int = 9222) -> tuple[asyncio.subprocess.Process, s
     chrome_bin = await _find_chrome_binary()
     logger.info("Starting Chrome: %s on port %d", chrome_bin, port)
 
+    # Persistent profile keeps cookies/logins across sessions
+    CHROME_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    profile_path = str(CHROME_PROFILE_DIR.resolve())
+
     proc = await asyncio.create_subprocess_exec(
         chrome_bin,
         "--headless=new",
         f"--remote-debugging-port={port}",
+        f"--user-data-dir={profile_path}",
         "--no-sandbox",
         "--disable-gpu",
         "--disable-dev-shm-usage",
@@ -302,12 +308,18 @@ async def run_browser_task(
             llm=llm,
             browser=browser,
             use_vision=True,
-            max_actions_per_step=2,
+            max_actions_per_step=4,
             extend_system_message=(
-                "IMPORTANT: Do EXACTLY what the task asks — nothing more. "
-                "Once the task is completed, call the done action immediately. "
-                "Do NOT click on search results, do NOT navigate further, do NOT explore "
-                "unless the task explicitly asks you to. Stop as soon as the requested action is performed."
+                "IMPORTANT RULES:\n"
+                "1. Do EXACTLY what the task asks — nothing more, nothing less.\n"
+                "2. When asked to SEARCH for something, find the search bar/input field, click it, "
+                "type the search query, and press Enter. Do NOT click category links or browse manually.\n"
+                "3. Once the task is completed, call the done action IMMEDIATELY.\n"
+                "4. Do NOT click on search results, do NOT navigate further, do NOT explore "
+                "unless the task explicitly asks you to.\n"
+                "5. If you find yourself clicking through menus or categories instead of searching, STOP — "
+                "go back and use the search bar instead.\n"
+                "6. NEVER claim a task is done if you haven't actually performed the requested action."
             ),
         )
 

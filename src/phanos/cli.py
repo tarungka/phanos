@@ -33,7 +33,7 @@ async def main() -> None:
             f"with {len(bridge.tool_names())} tool(s)[/info]"
         )
 
-    console.print("[info]Phanos — local LLM chatbot (powered by Qwen3:14B via Ollama)[/info]")
+    console.print("[info]Phanos — local LLM chatbot (powered by Gemma4:26B via Ollama)[/info]")
     console.print("[info]Commands: /quit, /exit, /clear, /tools[/info]\n")
 
     try:

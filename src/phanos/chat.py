@@ -333,9 +333,20 @@ class Chat:
         mcp_bridge: MCPBridge | None = None,
         thinking: bool = False,
         approve_tool: Callable[[ApprovalRequest], Awaitable[bool]] | None = None,
+        image_url: str | None = None,
     ) -> AsyncGenerator[ThinkingChunk | ContentChunk | ToolCall | SubAgentStart | ApprovalRequest | StreamDone | UsageInfo, None]:
         """Send a user message and yield chunks. Coordinator delegates to sub-agents."""
-        self._messages.append({"role": "user", "content": user_message})
+        if image_url:
+            # Multimodal message with image
+            self._messages.append({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_message},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ],
+            })
+        else:
+            self._messages.append({"role": "user", "content": user_message})
 
         # Coordinator gets only delegate + get_current_time (1-2 tools)
         tools = self._get_coordinator_tools(mcp_bridge) if mcp_bridge and mcp_bridge.has_tools else None
@@ -350,8 +361,9 @@ class Chat:
             if tools:
                 kwargs["tools"] = tools
             extra_body: dict = {"num_ctx": NUM_CTX}
-            if thinking:
-                extra_body["reasoning_effort"] = "high"
+            # Coordinator should NOT use deep thinking — it just picks tools and delegates.
+            # Thinking wastes 5+ minutes on simple routing decisions.
+            # Sub-agents handle the actual reasoning.
             kwargs["extra_body"] = extra_body
 
             stream = await self._client.chat.completions.create(**kwargs)
@@ -480,8 +492,15 @@ class Chat:
         old_text = json.dumps(old_messages)
         tokens_before = len(old_text) // 4
 
+        def _extract_text(content) -> str:
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                return " ".join(p.get("text", "") for p in content if p.get("type") == "text")
+            return ""
+
         conversation_text = "\n".join(
-            f"{m.get('role', 'unknown')}: {m.get('content', '')}"
+            f"{m.get('role', 'unknown')}: {_extract_text(m.get('content', ''))}"
             for m in old_messages if m.get("content")
         )
 

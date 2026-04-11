@@ -40,8 +40,9 @@ class BrowserStream:
         )
         self._running = True
 
-        # Enable page events
+        # Enable page events and runtime for JS evaluation
         await self._send("Page.enable", {})
+        await self._send("Runtime.enable", {})
 
         # Start screencast
         await self._send("Page.startScreencast", {
@@ -88,6 +89,7 @@ class BrowserStream:
             "type": "mouseMoved",
             "x": x, "y": y,
         })
+        await asyncio.sleep(0.02)
         await self._send("Input.dispatchMouseEvent", {
             "type": "mousePressed",
             "x": x, "y": y,
@@ -95,12 +97,27 @@ class BrowserStream:
             "buttons": buttons,
             "clickCount": 1,
         })
+        await asyncio.sleep(0.05)
         await self._send("Input.dispatchMouseEvent", {
             "type": "mouseReleased",
             "x": x, "y": y,
             "button": button,
             "buttons": 0,
             "clickCount": 1,
+        })
+        # Fallback: JS click for sites where CDP mouse events don't trigger handlers
+        # (common with Google, React apps, and other complex SPAs)
+        await asyncio.sleep(0.03)
+        await self._send("Runtime.evaluate", {
+            "expression": f"""
+                (function() {{
+                    var el = document.elementFromPoint({x}, {y});
+                    if (el) {{
+                        el.focus();
+                        el.click();
+                    }}
+                }})()
+            """,
         })
 
     async def mouse_move(self, x: int, y: int):
@@ -111,44 +128,68 @@ class BrowserStream:
         })
 
     async def type_text(self, text: str):
-        """Type text character by character."""
+        """Type text character by character with realistic timing."""
         for char in text:
+            code = ord(char)
             await self._send("Input.dispatchKeyEvent", {
                 "type": "keyDown",
                 "key": char,
+                "windowsVirtualKeyCode": code,
+                "nativeVirtualKeyCode": code,
             })
             await self._send("Input.dispatchKeyEvent", {
                 "type": "char",
                 "text": char,
+                "key": char,
+                "windowsVirtualKeyCode": code,
+                "nativeVirtualKeyCode": code,
             })
             await self._send("Input.dispatchKeyEvent", {
                 "type": "keyUp",
                 "key": char,
+                "windowsVirtualKeyCode": code,
+                "nativeVirtualKeyCode": code,
             })
+            await asyncio.sleep(0.015)
 
     async def key_press(self, key: str, code: str = ""):
         """Press a key (Enter, Tab, Backspace, Escape, etc.)."""
-        key_map = {
-            "Enter": "\r", "Tab": "\t", "Backspace": "\b",
-            "Escape": "\x1b", "Delete": "\x7f",
+        # Map key names to text characters and virtual key codes
+        _KEY_INFO: dict[str, tuple[str, int, str]] = {
+            # key: (text, virtualKeyCode, code)
+            "Enter":      ("\r",   13, "Enter"),
+            "Tab":        ("\t",    9, "Tab"),
+            "Backspace":  ("\b",    8, "Backspace"),
+            "Escape":     ("\x1b", 27, "Escape"),
+            "Delete":     ("\x7f", 46, "Delete"),
+            "ArrowUp":    ("",     38, "ArrowUp"),
+            "ArrowDown":  ("",     40, "ArrowDown"),
+            "ArrowLeft":  ("",     37, "ArrowLeft"),
+            "ArrowRight": ("",     39, "ArrowRight"),
+            "Home":       ("",     36, "Home"),
+            "End":        ("",     35, "End"),
+            "PageUp":     ("",     33, "PageUp"),
+            "PageDown":   ("",     34, "PageDown"),
+            " ":          (" ",    32, "Space"),
         }
-        text = key_map.get(key, "")
-        await self._send("Input.dispatchKeyEvent", {
-            "type": "keyDown",
+        text, vk, key_code = _KEY_INFO.get(key, ("", 0, code or key))
+        key_code = code or key_code
+
+        base = {
             "key": key,
-            "code": code or key,
-            "text": text,
-        })
+            "code": key_code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+        }
+        await self._send("Input.dispatchKeyEvent", {**base, "type": "keyDown", "text": text})
         if text:
+            await asyncio.sleep(0.01)
             await self._send("Input.dispatchKeyEvent", {
-                "type": "char",
-                "text": text,
+                "type": "char", "text": text, "key": key,
+                "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk,
             })
-        await self._send("Input.dispatchKeyEvent", {
-            "type": "keyUp",
-            "key": key,
-            "code": code or key,
-        })
+        await asyncio.sleep(0.01)
+        await self._send("Input.dispatchKeyEvent", {**base, "type": "keyUp"})
 
     async def scroll(self, x: int, y: int, delta_x: int = 0, delta_y: int = -120):
         """Forward scroll wheel event."""

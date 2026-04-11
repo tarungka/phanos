@@ -52,7 +52,7 @@ export function MessageList({ messages, searchQuery, highlightMessageId, onSend,
                 Phanos
               </h2>
               <p className="mt-2 text-sm text-muted-foreground">
-                Local LLM chatbot powered by Qwen3:14B
+                Local LLM chatbot powered by Gemma4:26B
               </p>
               <div className="mt-8 flex flex-wrap justify-center gap-2">
                 {[
