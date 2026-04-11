@@ -143,6 +143,12 @@ class PersistentBrowser:
                     pass
 
         _used_ports.discard(self._chrome_port)
+        # Make room for the sentinel so consumers unblock cleanly
+        if self.frame_queue.full():
+            try:
+                self.frame_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
         try:
             self.frame_queue.put_nowait(None)
         except asyncio.QueueFull:
@@ -397,9 +403,6 @@ def _allocate_chrome_port(start: int = 9222) -> int:
 
 async def _start_chrome(port: int = 9222, headless: bool = True) -> tuple[asyncio.subprocess.Process, str]:
     """Start Chrome with remote debugging and return (process, cdp_url)."""
-    # Find a free port
-    while port in _used_ports:
-        port += 1
     # Also check if port is already in use by another process
     try:
         async with httpx.AsyncClient() as client:
@@ -409,8 +412,6 @@ async def _start_chrome(port: int = 9222, headless: bool = True) -> tuple[asynci
                 port += 1
     except Exception:
         pass  # Port is free
-
-    _used_ports.add(port)
     chrome_bin = await _find_chrome_binary()
     logger.info("Starting Chrome: %s on port %d (headless=%s)", chrome_bin, port, headless)
 

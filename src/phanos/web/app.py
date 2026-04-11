@@ -22,9 +22,9 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 
 from phanos.chat import (
-    ApprovalRequest, Chat, ContentChunk, StreamDone, SubAgentBrowserFrame,
-    SubAgentBrowserLog, SubAgentDone, SubAgentScreenshot, SubAgentStart,
-    SubAgentThinking, SubAgentToolCall, ThinkingChunk, ToolCall, UsageInfo,
+    ApprovalRequest, Chat, ContentChunk, StreamDone, SubAgentDone,
+    SubAgentScreenshot, SubAgentStart, SubAgentThinking, SubAgentToolCall,
+    ThinkingChunk, ToolCall, UsageInfo,
 )
 from phanos.mcp_bridge import MCPBridge
 from phanos import sessions
@@ -532,18 +532,6 @@ async def chat_ws(ws: WebSocket):
                             "step": item.step,
                             "url": item.url,
                             "duration": item.duration,
-                        }))
-                    elif isinstance(item, SubAgentBrowserFrame):
-                        await ws.send_text(json.dumps({
-                            "type": "browser_frame",
-                            "data": item.data,
-                            "timestamp": item.timestamp,
-                        }))
-                    elif isinstance(item, SubAgentBrowserLog):
-                        await ws.send_text(json.dumps({
-                            "type": "subagent_browser_log",
-                            "message": item.message,
-                            "level": item.level,
                         }))
                     elif isinstance(item, SubAgentDone):
                         await ws.send_text(json.dumps({
