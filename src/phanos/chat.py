@@ -246,6 +246,18 @@ class Chat:
         logger.debug("run_subagent: discovered %d tools for categories=%s: %s",
                      len(tools), tool_categories, [t["function"]["name"] for t in tools])
 
+        if not tools:
+            missing = ", ".join(tool_categories)
+            result = (
+                f"[No tools available for categories: {missing}. "
+                f"The required MCP servers may not be enabled in Settings → MCP Servers, "
+                f"or may not have connected at startup. "
+                f"Enable them and restart the server.]"
+            )
+            logger.warning("run_subagent: 0 tools for categories=%s — aborting", tool_categories)
+            yield SubAgentDone(result=result)
+            return
+
         subagent._messages.append({"role": "user", "content": task})
 
         params = {

@@ -57,6 +57,7 @@ class BrowserSettings:
 class McpSettings:
     enabled: list[str] = field(default_factory=lambda: [
         "filesystem", "fetch", "memory", "time", "github", "git",
+        "brave-search", "sequential-thinking", "slack", "postgres",
     ])
 
 
