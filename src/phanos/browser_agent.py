@@ -540,9 +540,12 @@ async def _start_chrome(port: int = 9222, headless: bool = True) -> tuple[asynci
     chrome_bin = await _find_chrome_binary()
     logger.info("Starting Chrome: %s on port %d (headless=%s)", chrome_bin, port, headless)
 
-    # Persistent profile keeps cookies/logins across sessions
-    CHROME_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    profile_path = str(CHROME_PROFILE_DIR.resolve())
+    # Per-port profile dirs so concurrent Chrome instances don't collide on
+    # SingletonLock. They still share the parent CHROME_PROFILE_DIR so it's
+    # easy to wipe state for all of them at once if needed.
+    profile_root = CHROME_PROFILE_DIR / f"port-{port}"
+    profile_root.mkdir(parents=True, exist_ok=True)
+    profile_path = str(profile_root.resolve())
 
     headless_flags = ["--headless=new"] if headless else []
 
@@ -561,7 +564,7 @@ async def _start_chrome(port: int = 9222, headless: bool = True) -> tuple[asynci
         "--disable-blink-features=AutomationControlled",
         '--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
     )
 
     # Wait for Chrome to be ready
@@ -575,9 +578,25 @@ async def _start_chrome(port: int = 9222, headless: bool = True) -> tuple[asynci
                     return proc, cdp_http
         except Exception:
             await asyncio.sleep(0.5)
+        if proc.returncode is not None:
+            # Chrome exited before responding — surface its stderr instead of
+            # waiting the full 15s and then masking the real cause with a
+            # ProcessLookupError from kill().
+            try:
+                err = (await proc.stderr.read()).decode(errors="replace") if proc.stderr else ""
+            except Exception:
+                err = ""
+            tail = err.strip().splitlines()[-5:]
+            raise RuntimeError(
+                f"Chrome exited (returncode={proc.returncode}) before opening "
+                f"the CDP port {port}. Last stderr lines:\n  " + "\n  ".join(tail)
+            )
 
-    proc.kill()
-    raise RuntimeError("Chrome failed to start within 15 seconds")
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+    raise RuntimeError(f"Chrome failed to open CDP port {port} within 15 seconds")
 
 
 async def _get_page_ws_url(cdp_http: str) -> str:

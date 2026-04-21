@@ -1,9 +1,11 @@
 import { useState, useEffect } from "react";
 import { useChat } from "@/hooks/useChat";
+import { useVoiceRoom } from "@/hooks/useVoiceRoom";
 import { MessageList } from "./MessageList";
 import { ChatInput } from "./ChatInput";
 import { ContextBar } from "./ContextBar";
 import { ApprovalDialog } from "./ApprovalDialog";
+import { VoiceModeBanner } from "./VoiceModeBanner";
 import { Sidebar } from "@/components/Sidebar";
 import { SearchBar } from "./SearchBar";
 import { TimelinePanel } from "./TimelinePanel";
@@ -12,7 +14,7 @@ import { ResizableSplit } from "@/components/layout/ResizableSplit";
 import { useSearch } from "@/hooks/useSearch";
 import { useTimeline } from "@/hooks/useTimeline";
 import { Button } from "@/components/ui/button";
-import { Moon, Sun, PanelLeft, PanelRight, Brain, Sparkles, Link, Check, Settings as SettingsIcon } from "lucide-react";
+import { Moon, Sun, PanelLeft, PanelRight, Brain, Sparkles, Link, Check, Mic, Settings as SettingsIcon } from "lucide-react";
 import { useTheme } from "next-themes";
 import { cn } from "@/lib/utils";
 
@@ -26,6 +28,8 @@ export function ChatView() {
   const searchState = useSearch(messages);
   const timeline = useTimeline(messages, timelineSummaries);
   const [linkCopied, setLinkCopied] = useState(false);
+  const [voiceEnabled, setVoiceEnabled] = useState(false);
+  const voiceState = useVoiceRoom(sessionId, voiceEnabled);
 
   // Sync session ID to URL hash for shareability
   useEffect(() => {
@@ -146,6 +150,20 @@ export function ChatView() {
               <Brain className="h-4 w-4" />
             </Button>
             <Button
+              variant={voiceEnabled ? "default" : "ghost"}
+              size="icon"
+              className={cn("h-8 w-8", voiceEnabled && "bg-brand text-brand-foreground hover:bg-brand/90")}
+              onClick={() => {
+                if (!sessionId) {
+                  newSession();
+                }
+                setVoiceEnabled((v) => !v);
+              }}
+              title={voiceEnabled ? "Voice mode on" : "Voice mode off"}
+            >
+              <Mic className="h-4 w-4" />
+            </Button>
+            <Button
               variant={timelineOpen ? "default" : "ghost"}
               size="icon"
               className={cn("h-8 w-8", timelineOpen && "bg-brand text-brand-foreground hover:bg-brand/90")}
@@ -174,6 +192,14 @@ export function ChatView() {
         </header>
 
         <ContextBar usage={tokenUsage} />
+
+        {voiceEnabled && (
+          <VoiceModeBanner
+            status={voiceState.status}
+            error={voiceState.error}
+            onDisable={() => setVoiceEnabled(false)}
+          />
+        )}
 
         {searchOpen && (
           <SearchBar

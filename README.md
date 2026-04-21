@@ -132,6 +132,37 @@ npm run dev
 # Open http://localhost:5173
 ```
 
+### Voice Mode (LiveKit)
+
+Voice mode lets you talk to Phanos with your microphone and hear responses
+spoken back, while the existing visual UI keeps rendering tool calls,
+sub-agent events, and the browser panel. The whole stack is local —
+self-hosted LiveKit, faster-whisper STT, Kokoro TTS — and shares the same
+`Chat` brain as the text WebSocket so a conversation can mix typing and
+talking freely.
+
+```bash
+# 1. Bring up the local voice stack (LiveKit + STT + TTS)
+docker compose -f docker-compose.voice.yml up -d
+
+# 2. Install voice extras into the Python env
+pip install -e '.[voice]'
+
+# 3. Install the LiveKit JS client into the frontend
+cd frontend && npm install && cd ..
+
+# 4. Start the LiveKit Agents worker (separate process)
+python -m phanos.voice.agent dev
+
+# 5. Run FastAPI and the frontend as usual, then click the mic icon
+#    in the chat header.
+```
+
+Override defaults via env vars (`LIVEKIT_URL`, `LIVEKIT_API_KEY`,
+`LIVEKIT_API_SECRET`, `PHANOS_STT_BASE_URL`, `PHANOS_TTS_BASE_URL`, etc.).
+The dev keys baked into `docker-compose.voice.yml` and
+`src/phanos/voice/token.py` match — keep them in sync if you change one.
+
 ## Sub-Agent Categories
 
 The coordinator delegates tasks by specifying tool categories. Each category maps to one or more MCP servers:

@@ -27,6 +27,9 @@ from phanos.mcp_bridge import MCPBridge
 from phanos import sessions
 from phanos.settings import get_settings, save_settings, set_global
 from phanos.browser_agent import PersistentBrowser, BrowserBusyError, BrowserStep, BrowserLog, BrowserDone
+from phanos.voice.broadcaster import CANCELLED, END_OF_TURN
+from phanos.voice.registry import ChatHandle, get_registry, repair_after_cancel
+from phanos.voice.token import LiveKitConfig, mint_user_token, room_for_session
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent.parent / "frontend" / "dist"
 LEGACY_STATIC = Path(__file__).parent / "static"
@@ -38,7 +41,11 @@ bridge = MCPBridge()
 async def lifespan(app: FastAPI):
     s = get_settings()
     await bridge.connect(enabled=set(s.mcp.enabled))
+    registry = get_registry()
+    await registry.start_evictor()
     yield
+    await registry.stop_evictor()
+    await registry.evict_all()
     await bridge.disconnect()
 
 
@@ -289,29 +296,30 @@ async def chat_ws(ws: WebSocket):
     await ws.accept()
     ws_id = uuid.uuid4().hex[:8]
     logger.info("ws_chat: connected id=%s peer=%s", ws_id, getattr(ws.client, "host", "?"))
-    chat = Chat()
-    current_session: sessions.SessionData | None = None
 
-    # Queue for chat messages (non-browser-input)
+    registry = get_registry()
+    handle: ChatHandle | None = None
+    current_session: sessions.SessionData | None = None
+    pump_task: asyncio.Task | None = None
+
     incoming: asyncio.Queue[dict | None] = asyncio.Queue()
 
-    # Per-session persistent browsers. Kept alive across chat-to-chat navigation
+    # Per-session persistent browsers, kept alive across chat-to-chat navigation
     # within the SPA; torn down in the WS finally block on tab close.
     browsers: dict[str, PersistentBrowser] = {}
-    # Session currently shown to the user — used for browser-input routing
     current_session_id: dict[str, str | None] = {"id": None}
-    # Frame-forwarder tasks, one per PersistentBrowser
     frame_forwarders: dict[str, asyncio.Task] = {}
 
+    approval_event = asyncio.Event()
+    approval_result: dict = {"approved": False}
+
     async def _forward_frames(pb: PersistentBrowser):
-        """Forward frames from a PersistentBrowser's queue to the WS, but only
-        when the panel's session is the currently-visible one."""
         while True:
             frame = await pb.frame_queue.get()
             if frame is None:
                 break
             if current_session_id["id"] != pb.session_id:
-                continue  # user is viewing a different chat — don't send
+                continue
             try:
                 await ws.send_text(json.dumps({
                     "type": "browser_panel_frame",
@@ -324,12 +332,10 @@ async def chat_ws(ws: WebSocket):
     async def _ensure_browser(session_id: str) -> PersistentBrowser:
         pb = browsers.get(session_id)
         if pb is None:
-            logger.info("ws=%s ensure_browser: creating new PersistentBrowser for session=%s", ws_id, session_id)
+            logger.info("ws=%s ensure_browser: creating PersistentBrowser session=%s", ws_id, session_id)
             pb = await PersistentBrowser.create(session_id)
             browsers[session_id] = pb
             frame_forwarders[session_id] = asyncio.create_task(_forward_frames(pb))
-        else:
-            logger.debug("ws=%s ensure_browser: reusing PersistentBrowser for session=%s", ws_id, session_id)
         await ws.send_text(json.dumps({
             "type": "browser_panel_open",
             "session_id": session_id,
@@ -337,14 +343,219 @@ async def chat_ws(ws: WebSocket):
         }))
         return pb
 
-    # Event for approval responses
-    approval_event = asyncio.Event()
-    approval_result: dict = {"approved": False}
-    # Shared handle on the active streaming task so the receiver can cancel it
-    stream_state: dict = {"task": None}
+    async def approve_tool(req: ApprovalRequest) -> bool:
+        approval_event.clear()
+        await ws.send_text(json.dumps({
+            "type": "approval_request",
+            "tool_call_id": req.tool_call_id,
+            "name": req.name,
+            "arguments": req.arguments,
+        }))
+        await approval_event.wait()
+        return approval_result["approved"]
+
+    async def _render_event(item, h: ChatHandle) -> None:
+        """Render a single Chat.send event to the WS client."""
+        if isinstance(item, ThinkingChunk):
+            await ws.send_text(json.dumps({"type": "thinking", "content": item.content}))
+        elif isinstance(item, ContentChunk):
+            await ws.send_text(json.dumps({"type": "token", "content": item.content}))
+        elif isinstance(item, SubAgentStart):
+            await ws.send_text(json.dumps({
+                "type": "subagent_start", "task": item.task, "tools": item.tools,
+            }))
+        elif isinstance(item, SubAgentThinking):
+            await ws.send_text(json.dumps({"type": "subagent_thinking", "content": item.content}))
+        elif isinstance(item, SubAgentToolCall):
+            await ws.send_text(json.dumps({
+                "type": "subagent_tool_call", "name": item.name,
+                "arguments": item.arguments, "result": item.result[:2000],
+            }))
+        elif isinstance(item, SubAgentScreenshot):
+            await ws.send_text(json.dumps({
+                "type": "subagent_screenshot", "image": item.image,
+                "action": item.action, "thinking": item.thinking,
+                "step": item.step, "url": item.url, "duration": item.duration,
+            }))
+        elif isinstance(item, SubAgentDone):
+            await ws.send_text(json.dumps({"type": "subagent_done", "result": item.result[:2000]}))
+        elif isinstance(item, ApprovalRequest):
+            pass  # already pushed by approve_tool callback
+        elif isinstance(item, ToolCall):
+            if item.name == "delegate_browser":
+                task_desc = item.arguments.get("task", "")
+                browser_tool_call_id = item.id
+
+                async def run_browser_bg(task: str, tool_call_id: str, session_id: str):
+                    steps_captured: list[dict] = []
+                    try:
+                        pb = await _ensure_browser(session_id)
+                        await ws.send_text(json.dumps({"type": "browser_panel_busy", "busy": True}))
+                        final_result = ""
+                        async for progress in pb.run_agent(task):
+                            if isinstance(progress, BrowserStep):
+                                steps_captured.append({
+                                    "image": progress.screenshot,
+                                    "action": progress.action,
+                                    "thinking": progress.thinking,
+                                    "step": progress.step,
+                                    "url": progress.url,
+                                    "duration": progress.duration,
+                                })
+                                await ws.send_text(json.dumps({
+                                    "type": "browser_panel_step",
+                                    "image": progress.screenshot,
+                                    "action": progress.action,
+                                    "thinking": progress.thinking,
+                                    "step": progress.step,
+                                    "url": progress.url,
+                                    "duration": progress.duration,
+                                }))
+                            elif isinstance(progress, BrowserLog):
+                                await ws.send_text(json.dumps({
+                                    "type": "browser_panel_log",
+                                    "message": progress.message,
+                                    "level": progress.level,
+                                }))
+                            elif isinstance(progress, BrowserDone):
+                                final_result = progress.result
+
+                        stripped = final_result.lstrip()
+                        is_await = stripped.startswith("[AWAIT_USER]")
+                        is_bad = stripped.startswith("[BAD_TASK]")
+
+                        if is_await:
+                            tool_content = (
+                                f"[Browser paused — waiting for user to complete a human-only step: "
+                                f"{stripped.removeprefix('[AWAIT_USER]').strip()}]"
+                            )
+                        elif is_bad:
+                            reason = stripped.removeprefix("[BAD_TASK]").strip()
+                            tool_content = (
+                                f"[Browser refused the task as malformed: {reason} "
+                                f"Retry with a clear natural-language task that includes "
+                                f"a URL or explicit action.]"
+                            )
+                            logger.warning(
+                                "ws=%s run_browser_bg: BAD_TASK refusal — task=%r reason=%r",
+                                ws_id, task[:200], reason,
+                            )
+                        else:
+                            tool_content = f"[Browser result]: {final_result}"
+
+                        for m in h.chat.messages:
+                            if m.get("role") == "tool" and m.get("tool_call_id") == tool_call_id:
+                                m["content"] = tool_content
+                                break
+
+                        await ws.send_text(json.dumps({"type": "browser_panel_busy", "busy": False}))
+
+                        if is_await:
+                            await ws.send_text(json.dumps({
+                                "type": "browser_panel_await",
+                                "reason": stripped.removeprefix("[AWAIT_USER]").strip(),
+                                "original_task": task,
+                            }))
+                        else:
+                            await ws.send_text(json.dumps({
+                                "type": "browser_panel_done",
+                                "result": (tool_content if is_bad else final_result)[:2000],
+                                "steps": steps_captured,
+                            }))
+
+                        if current_session:
+                            current_session.messages = list(h.chat.messages)
+                            sessions.save_session(current_session)
+                    except BrowserBusyError as e:
+                        await ws.send_text(json.dumps({"type": "error", "content": str(e)}))
+                    except Exception as e:
+                        logger.exception("Background browser agent error")
+                        await ws.send_text(json.dumps({
+                            "type": "error",
+                            "content": f"Browser agent error: {e}",
+                        }))
+
+                browser_session_id = (
+                    current_session.meta.id if current_session
+                    else f"transient-{uuid.uuid4().hex[:8]}"
+                )
+                asyncio.create_task(run_browser_bg(task_desc, browser_tool_call_id, browser_session_id))
+                await ws.send_text(json.dumps({
+                    "type": "tool_call",
+                    "name": "delegate",
+                    "arguments": item.arguments,
+                    "result": "Browser session started — you can continue chatting",
+                }))
+            else:
+                await ws.send_text(json.dumps({
+                    "type": "tool_call",
+                    "name": item.name,
+                    "arguments": item.arguments,
+                    "result": item.result[:2000],
+                }))
+        elif isinstance(item, StreamDone):
+            # Suppressed — the broadcaster's END_OF_TURN sentinel triggers the
+            # WS 'done' message exactly once per turn.
+            pass
+        elif isinstance(item, UsageInfo):
+            await ws.send_text(json.dumps({
+                "type": "usage",
+                "prompt_tokens": item.prompt_tokens,
+                "completion_tokens": item.completion_tokens,
+                "total_tokens": item.total_tokens,
+                "context_window": item.context_window,
+            }))
+            if h.chat.needs_compaction(item.prompt_tokens):
+                try:
+                    summary, saved = await h.chat.compact()
+                    if saved > 0:
+                        await ws.send_text(json.dumps({
+                            "type": "compacted",
+                            "summary": summary[:500],
+                            "tokens_saved": saved,
+                        }))
+                except Exception:
+                    pass
+
+    async def _pump_visual_events(h: ChatHandle):
+        """Long-lived: subscribe to the broadcaster and render every event to WS.
+
+        Stays subscribed across many turns. Voice-initiated turns (via the
+        SSE bridge) appear here too, so the visual UI stays in sync regardless
+        of which side started the turn.
+        """
+        async with h.broadcaster.subscribe() as q:
+            while True:
+                event = await q.get()
+                if event is END_OF_TURN:
+                    await ws.send_text(json.dumps({"type": "done"}))
+                    continue
+                if event is CANCELLED:
+                    await ws.send_text(json.dumps({
+                        "type": "info",
+                        "content": "Generation stopped.",
+                    }))
+                    await ws.send_text(json.dumps({"type": "done"}))
+                    continue
+                try:
+                    await _render_event(event, h)
+                except Exception:
+                    logger.exception("ws=%s render error", ws_id)
+
+    async def _switch_handle(new_handle: ChatHandle | None) -> None:
+        nonlocal handle, pump_task
+        if pump_task is not None:
+            pump_task.cancel()
+            try:
+                await pump_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            pump_task = None
+        handle = new_handle
+        if handle is not None:
+            pump_task = asyncio.create_task(_pump_visual_events(handle))
 
     async def ws_receiver():
-        """Background task: read WS messages, route browser input directly, queue the rest."""
         try:
             while True:
                 data = await ws.receive_text()
@@ -354,20 +565,16 @@ async def chat_ws(ws: WebSocket):
                     logger.warning("ws=%s recv: invalid JSON (%s): %r", ws_id, e, data[:200])
                     continue
                 msg_type = msg.get("type", "")
-                # Avoid logging full frame/image payloads — log keys and shape instead
                 loggable = {k: (f"<{len(v)} bytes>" if isinstance(v, str) and len(v) > 200 else v)
                             for k, v in msg.items() if k not in ("image", "data", "last_frame")}
                 logger.debug("ws=%s recv: type=%s payload=%s", ws_id, msg_type or "<no-type>", summarize(loggable, max_chars=400))
 
-                # Stop button: cancel whatever chat.send is currently streaming
                 if msg_type == "stop":
-                    task = stream_state.get("task")
-                    if task is not None and not task.done():
+                    if handle is not None and handle.broadcaster.is_running:
                         logger.info("ws=%s recv stop: cancelling active stream", ws_id)
-                        task.cancel()
+                        await handle.broadcaster.cancel_current()
                     continue
 
-                # Browser input: forward directly to BrowserStream (low latency)
                 if msg_type in ("browser_click", "browser_type", "browser_key", "browser_scroll", "browser_mouse_move"):
                     sid = current_session_id["id"]
                     pb = browsers.get(sid) if sid else None
@@ -393,33 +600,18 @@ async def chat_ws(ws: WebSocket):
                         logger.warning("Browser input dropped — no active stream (type=%s)", msg_type)
                     continue
 
-                # Approval response: signal the waiting callback
                 if msg_type == "approval_response":
                     approval_result["approved"] = msg.get("approved", False)
                     approval_event.set()
                     continue
 
-                # Everything else: queue for main loop
                 await incoming.put(msg)
         except WebSocketDisconnect:
             await incoming.put(None)
         except Exception:
             await incoming.put(None)
 
-    # Start the receiver task
     receiver_task = asyncio.create_task(ws_receiver())
-
-    async def approve_tool(req: ApprovalRequest) -> bool:
-        """Send approval request and wait for response via event (not blocking WS receive)."""
-        approval_event.clear()
-        await ws.send_text(json.dumps({
-            "type": "approval_request",
-            "tool_call_id": req.tool_call_id,
-            "name": req.name,
-            "arguments": req.arguments,
-        }))
-        await approval_event.wait()
-        return approval_result["approved"]
 
     try:
         while True:
@@ -427,7 +619,6 @@ async def chat_ws(ws: WebSocket):
             if msg is None:
                 break
 
-            # Handle session loading
             if msg.get("type") == "load_session":
                 session_id = msg.get("session_id", "")
                 logger.info("ws=%s load_session: id=%s", ws_id, session_id)
@@ -435,8 +626,9 @@ async def chat_ws(ws: WebSocket):
                 if session:
                     current_session = session
                     current_session_id["id"] = session.meta.id
-                    chat = Chat()
-                    chat._messages = list(session.messages)
+                    new_handle = await registry.get_or_create(session.meta.id, load_from_disk=False)
+                    new_handle.chat._messages = list(session.messages)
+                    await _switch_handle(new_handle)
                     logger.info(
                         "ws=%s load_session: loaded id=%s n_messages=%d title=%r",
                         ws_id, session.meta.id, len(session.messages), session.meta.title,
@@ -446,7 +638,6 @@ async def chat_ws(ws: WebSocket):
                         "session_id": session.meta.id,
                         "messages": session.messages,
                     }))
-                    # Surface panel state for this session
                     pb = browsers.get(session.meta.id)
                     if pb is not None:
                         await ws.send_text(json.dumps({
@@ -460,11 +651,11 @@ async def chat_ws(ws: WebSocket):
                     logger.warning("ws=%s load_session: id=%s not found", ws_id, session_id)
                 continue
 
-            # Handle new session creation
             if msg.get("type") == "new_session":
                 current_session = sessions.create_session(msg.get("title", "New conversation"))
                 current_session_id["id"] = current_session.meta.id
-                chat = Chat()
+                new_handle = await registry.register(current_session.meta.id, Chat())
+                await _switch_handle(new_handle)
                 logger.info("ws=%s new_session: id=%s", ws_id, current_session.meta.id)
                 await ws.send_text(json.dumps({
                     "type": "session_created",
@@ -491,12 +682,19 @@ async def chat_ws(ws: WebSocket):
             if not user_message:
                 continue
 
-            user_image = msg.get("image")  # data URL like "data:image/jpeg;base64,..."
+            user_image = msg.get("image")
+
+            if handle is None:
+                await ws.send_text(json.dumps({
+                    "type": "error",
+                    "content": "No session loaded — create or load one before sending messages.",
+                }))
+                continue
 
             if user_message == "/clear":
-                chat.clear()
+                handle.chat.clear()
                 if current_session:
-                    current_session.messages = list(chat.messages)
+                    current_session.messages = list(handle.chat.messages)
                     sessions.save_session(current_session)
                 await ws.send_text(json.dumps({"type": "info", "content": "Conversation cleared."}))
                 continue
@@ -507,235 +705,49 @@ async def chat_ws(ws: WebSocket):
                 continue
 
             thinking_enabled = msg.get("thinking", False)
+            active_handle = handle  # capture for the closures below
 
-            async def _stream_chat():
-                async for item in chat.send(
+            async def _gen():
+                async for ev in active_handle.chat.send(
                     user_message,
                     mcp_bridge=bridge,
                     thinking=thinking_enabled,
                     approve_tool=approve_tool,
                     image_url=user_image,
                 ):
-                    if isinstance(item, ThinkingChunk):
-                        await ws.send_text(json.dumps({
-                            "type": "thinking",
-                            "content": item.content,
-                        }))
-                    elif isinstance(item, ContentChunk):
-                        await ws.send_text(json.dumps({
-                            "type": "token",
-                            "content": item.content,
-                        }))
-                    elif isinstance(item, SubAgentStart):
-                        await ws.send_text(json.dumps({
-                            "type": "subagent_start",
-                            "task": item.task,
-                            "tools": item.tools,
-                        }))
-                    elif isinstance(item, SubAgentThinking):
-                        await ws.send_text(json.dumps({
-                            "type": "subagent_thinking",
-                            "content": item.content,
-                        }))
-                    elif isinstance(item, SubAgentToolCall):
-                        await ws.send_text(json.dumps({
-                            "type": "subagent_tool_call",
-                            "name": item.name,
-                            "arguments": item.arguments,
-                            "result": item.result[:2000],
-                        }))
-                    elif isinstance(item, SubAgentScreenshot):
-                        await ws.send_text(json.dumps({
-                            "type": "subagent_screenshot",
-                            "image": item.image,
-                            "action": item.action,
-                            "thinking": item.thinking,
-                            "step": item.step,
-                            "url": item.url,
-                            "duration": item.duration,
-                        }))
-                    elif isinstance(item, SubAgentDone):
-                        await ws.send_text(json.dumps({
-                            "type": "subagent_done",
-                            "result": item.result[:2000],
-                        }))
-                    elif isinstance(item, ApprovalRequest):
-                        pass  # Already sent inside approve_tool callback
-                    elif isinstance(item, ToolCall):
-                        if item.name == "delegate_browser":
-                            # Start browser sub-agent in BACKGROUND — don't block chat
-                            task_desc = item.arguments.get("task", "")
-                            browser_tool_call_id = item.id
+                    yield ev
 
-                            async def run_browser_bg(task: str, tool_call_id: str, session_id: str):
-                                steps_captured: list[dict] = []
-                                try:
-                                    pb = await _ensure_browser(session_id)
-                                    await ws.send_text(json.dumps({
-                                        "type": "browser_panel_busy",
-                                        "busy": True,
-                                    }))
-                                    final_result = ""
-                                    async for progress in pb.run_agent(task):
-                                        if isinstance(progress, BrowserStep):
-                                            steps_captured.append({
-                                                "image": progress.screenshot,
-                                                "action": progress.action,
-                                                "thinking": progress.thinking,
-                                                "step": progress.step,
-                                                "url": progress.url,
-                                                "duration": progress.duration,
-                                            })
-                                            await ws.send_text(json.dumps({
-                                                "type": "browser_panel_step",
-                                                "image": progress.screenshot,
-                                                "action": progress.action,
-                                                "thinking": progress.thinking,
-                                                "step": progress.step,
-                                                "url": progress.url,
-                                                "duration": progress.duration,
-                                            }))
-                                        elif isinstance(progress, BrowserLog):
-                                            await ws.send_text(json.dumps({
-                                                "type": "browser_panel_log",
-                                                "message": progress.message,
-                                                "level": progress.level,
-                                            }))
-                                        elif isinstance(progress, BrowserDone):
-                                            final_result = progress.result
-
-                                    # Detect the [AWAIT_USER] pause marker (OTP / password / captcha)
-                                    # and the [BAD_TASK] refusal marker (incoherent task text).
-                                    stripped = final_result.lstrip()
-                                    is_await = stripped.startswith("[AWAIT_USER]")
-                                    is_bad = stripped.startswith("[BAD_TASK]")
-
-                                    if is_await:
-                                        tool_content = (
-                                            f"[Browser paused — waiting for user to complete a human-only step: "
-                                            f"{stripped.removeprefix('[AWAIT_USER]').strip()}]"
-                                        )
-                                    elif is_bad:
-                                        reason = stripped.removeprefix("[BAD_TASK]").strip()
-                                        tool_content = (
-                                            f"[Browser refused the task as malformed: {reason} "
-                                            f"Retry with a clear natural-language task that includes "
-                                            f"a URL or explicit action.]"
-                                        )
-                                        logger.warning(
-                                            "ws=%s run_browser_bg: BAD_TASK refusal — task=%r reason=%r",
-                                            ws_id, task[:200], reason,
-                                        )
-                                    else:
-                                        tool_content = f"[Browser result]: {final_result}"
-
-                                    for m in chat.messages:
-                                        if m.get("role") == "tool" and m.get("tool_call_id") == tool_call_id:
-                                            m["content"] = tool_content
-                                            break
-
-                                    await ws.send_text(json.dumps({
-                                        "type": "browser_panel_busy",
-                                        "busy": False,
-                                    }))
-
-                                    if is_await:
-                                        await ws.send_text(json.dumps({
-                                            "type": "browser_panel_await",
-                                            "reason": stripped.removeprefix("[AWAIT_USER]").strip(),
-                                            "original_task": task,
-                                        }))
-                                    else:
-                                        # Both normal completions and BAD_TASK refusals render
-                                        # as a finished BrowserCard in the chat history.
-                                        await ws.send_text(json.dumps({
-                                            "type": "browser_panel_done",
-                                            "result": (tool_content if is_bad else final_result)[:2000],
-                                            "steps": steps_captured,
-                                        }))
-
-                                    if current_session:
-                                        current_session.messages = list(chat.messages)
-                                        sessions.save_session(current_session)
-                                except BrowserBusyError as e:
-                                    await ws.send_text(json.dumps({
-                                        "type": "error",
-                                        "content": str(e),
-                                    }))
-                                except Exception as e:
-                                    logger.exception("Background browser agent error")
-                                    await ws.send_text(json.dumps({
-                                        "type": "error",
-                                        "content": f"Browser agent error: {e}",
-                                    }))
-
-                            session_id = current_session.meta.id if current_session else f"transient-{uuid.uuid4().hex[:8]}"
-                            asyncio.create_task(run_browser_bg(task_desc, browser_tool_call_id, session_id))
-                            # Send the start signal but DON'T block
-                            await ws.send_text(json.dumps({
-                                "type": "tool_call",
-                                "name": "delegate",
-                                "arguments": item.arguments,
-                                "result": "Browser session started — you can continue chatting",
-                            }))
-                        else:
-                            await ws.send_text(json.dumps({
-                                "type": "tool_call",
-                                "name": item.name,
-                                "arguments": item.arguments,
-                                "result": item.result[:2000],
-                            }))
-                    elif isinstance(item, StreamDone):
-                        await ws.send_text(json.dumps({"type": "done"}))
-                    elif isinstance(item, UsageInfo):
-                        await ws.send_text(json.dumps({
-                            "type": "usage",
-                            "prompt_tokens": item.prompt_tokens,
-                            "completion_tokens": item.completion_tokens,
-                            "total_tokens": item.total_tokens,
-                            "context_window": item.context_window,
-                        }))
-                        if chat.needs_compaction(item.prompt_tokens):
-                            try:
-                                summary, saved = await chat.compact()
-                                if saved > 0:
-                                    await ws.send_text(json.dumps({
-                                        "type": "compacted",
-                                        "summary": summary[:500],
-                                        "tokens_saved": saved,
-                                    }))
-                            except Exception:
-                                pass
+            async def _on_complete(cancelled: bool) -> None:
+                if cancelled:
+                    repair_after_cancel(active_handle.chat.messages)
+                if current_session:
+                    current_session.messages = list(active_handle.chat.messages)
+                    if current_session.meta.title == "New conversation" and user_message:
+                        current_session.meta.title = user_message[:60]
+                    sessions.save_session(current_session)
 
             try:
-                stream_state["task"] = asyncio.create_task(_stream_chat())
-                await stream_state["task"]
-            except asyncio.CancelledError:
-                await ws.send_text(json.dumps({
-                    "type": "info",
-                    "content": "Generation stopped.",
-                }))
-                await ws.send_text(json.dumps({"type": "done"}))
+                async with active_handle.turn_lock:
+                    await active_handle.broadcaster.run_turn(_gen, on_complete=_on_complete)
+                    try:
+                        await active_handle.broadcaster.current_task
+                    except asyncio.CancelledError:
+                        pass
             except Exception as e:
                 logger.exception("Error processing message: %s", user_message[:100])
-                await ws.send_text(json.dumps({
-                    "type": "error",
-                    "content": str(e),
-                }))
-            finally:
-                stream_state["task"] = None
+                await ws.send_text(json.dumps({"type": "error", "content": str(e)}))
 
-            # Auto-save session after each exchange (even if stopped)
-            if current_session:
-                current_session.messages = list(chat.messages)
-                if current_session.meta.title == "New conversation" and user_message:
-                    current_session.meta.title = user_message[:60]
-                sessions.save_session(current_session)
     except (WebSocketDisconnect, Exception):
-        if current_session:
-            current_session.messages = list(chat.messages)
+        if current_session and handle is not None:
+            current_session.messages = list(handle.chat.messages)
             sessions.save_session(current_session)
     finally:
+        if pump_task is not None:
+            pump_task.cancel()
+            try:
+                await pump_task
+            except (asyncio.CancelledError, Exception):
+                pass
         logger.info("ws=%s cleanup: closing %d persistent browser(s)", ws_id, len(browsers))
         for sid, pb in list(browsers.items()):
             task = frame_forwarders.pop(sid, None)
@@ -752,6 +764,160 @@ async def chat_ws(ws: WebSocket):
         except (asyncio.CancelledError, Exception):
             pass
         logger.info("ws=%s disconnected", ws_id)
+
+
+# --- Voice (LiveKit) ---
+
+@app.post("/voice/token")
+async def voice_token(body: dict):
+    """Mint a LiveKit access token for the given session.
+
+    Frontend payload: ``{"session_id": "...", "name": "..."}``.
+    Response: ``{"url": "ws://...", "token": "<JWT>", "room": "session-..."}``.
+    """
+    session_id = body.get("session_id", "").strip()
+    if not session_id:
+        return {"error": "session_id required"}
+    grant = mint_user_token(session_id, name=body.get("name"))
+    return {
+        "url": grant.url,
+        "token": grant.token,
+        "room": grant.room,
+        "identity": grant.identity,
+    }
+
+
+@app.post("/internal/voice/turn")
+async def voice_turn(body: dict):
+    """Bridge endpoint called by the LiveKit agent worker.
+
+    Body: ``{"session_id": "...", "transcript": "..."}``.
+
+    The endpoint runs ``Chat.send(transcript)`` for the session via the shared
+    broadcaster — which means the open ``/ws/chat`` (if any) sees the same
+    events in real time. The response is a Server-Sent-Events stream of JSON
+    objects, one per turn event, terminating with ``{"event": "done"}`` (or
+    ``{"event": "cancelled"}``).
+
+    Voice has no UI for write-tool approval, so the bridge auto-denies all
+    approval requests. Users must switch to the text WebSocket to approve
+    destructive operations.
+    """
+    from fastapi.responses import StreamingResponse
+
+    session_id = body.get("session_id", "").strip()
+    transcript = body.get("transcript", "").strip()
+    if not session_id or not transcript:
+        return {"error": "session_id and transcript required"}
+
+    registry = get_registry()
+    handle = await registry.get_or_create(session_id)
+
+    async def _auto_deny(req: ApprovalRequest) -> bool:
+        logger.warning(
+            "voice/turn: auto-denying write tool %r (no voice approval UI)",
+            req.name,
+        )
+        return False
+
+    async def _gen():
+        async for ev in handle.chat.send(
+            transcript,
+            mcp_bridge=bridge,
+            thinking=False,
+            approve_tool=_auto_deny,
+            image_url=None,
+        ):
+            yield ev
+
+    async def _on_complete(cancelled: bool) -> None:
+        if cancelled:
+            repair_after_cancel(handle.chat.messages)
+        session = sessions.load_session(session_id)
+        if session is not None:
+            session.messages = list(handle.chat.messages)
+            sessions.save_session(session)
+
+    def _serialise(item) -> dict:
+        if isinstance(item, ThinkingChunk):
+            return {"event": "thinking", "content": item.content}
+        if isinstance(item, ContentChunk):
+            return {"event": "content", "content": item.content}
+        if isinstance(item, SubAgentStart):
+            return {"event": "subagent_start", "task": item.task, "tools": item.tools}
+        if isinstance(item, SubAgentThinking):
+            return {"event": "subagent_thinking", "content": item.content}
+        if isinstance(item, SubAgentToolCall):
+            return {
+                "event": "subagent_tool_call",
+                "name": item.name,
+                "arguments": item.arguments,
+                "result": item.result[:2000],
+            }
+        if isinstance(item, SubAgentScreenshot):
+            return {
+                "event": "subagent_screenshot",
+                "step": item.step,
+                "url": item.url,
+                "duration": item.duration,
+            }
+        if isinstance(item, SubAgentDone):
+            return {"event": "subagent_done", "result": item.result[:2000]}
+        if isinstance(item, ToolCall):
+            return {
+                "event": "tool_call",
+                "name": item.name,
+                "arguments": item.arguments,
+                "result": item.result[:2000],
+            }
+        if isinstance(item, StreamDone):
+            return {"event": "stream_done"}
+        if isinstance(item, UsageInfo):
+            return {
+                "event": "usage",
+                "prompt_tokens": item.prompt_tokens,
+                "completion_tokens": item.completion_tokens,
+                "total_tokens": item.total_tokens,
+                "context_window": item.context_window,
+            }
+        if isinstance(item, ApprovalRequest):
+            return {"event": "approval_request", "name": item.name}
+        return {"event": "unknown"}
+
+    async def event_stream():
+        # Queue subscription must be open BEFORE run_turn so we don't miss
+        # the first events.
+        async with handle.broadcaster.subscribe() as q:
+            # Serialise against any concurrent text turn on the same session.
+            async with handle.turn_lock:
+                await handle.broadcaster.run_turn(_gen, on_complete=_on_complete)
+                turn_task = handle.broadcaster.current_task
+                try:
+                    while True:
+                        event = await q.get()
+                        if event is END_OF_TURN:
+                            yield f"data: {json.dumps({'event': 'done'})}\n\n"
+                            break
+                        if event is CANCELLED:
+                            yield f"data: {json.dumps({'event': 'cancelled'})}\n\n"
+                            break
+                        yield f"data: {json.dumps(_serialise(event))}\n\n"
+                finally:
+                    # If we exit early — client disconnected, LiveKit
+                    # invalidated preemptive generation, etc. — cancel the
+                    # running turn before releasing the lock so the next
+                    # request can run_turn cleanly. Without this, the task
+                    # keeps streaming from Ollama in the background and the
+                    # next request hits "turn already in progress".
+                    if turn_task is not None and not turn_task.done():
+                        turn_task.cancel()
+                    if turn_task is not None:
+                        try:
+                            await turn_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
 # --- Debug browser session (standalone, no AI) ---

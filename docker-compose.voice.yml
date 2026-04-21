@@ -1,0 +1,45 @@
+# Local voice stack for Phanos.
+#
+# Brings up everything the LiveKit voice worker needs:
+#   - livekit-server         (WebRTC SFU, dev keys baked in)
+#   - faster-whisper-server  (OpenAI-compatible local Whisper)
+#   - kokoro-fastapi         (OpenAI-compatible local Kokoro TTS)
+#
+# Usage:
+#   docker compose -f docker-compose.voice.yml up -d
+#
+# Then in two more shells:
+#   uvicorn phanos.web.app:app --reload --port 8000
+#   python -m phanos.voice.agent dev
+#
+# The dev API key/secret in livekit.yaml are also the defaults baked into
+# src/phanos/voice/token.py — keep them in sync if you change one.
+
+services:
+  livekit-server:
+    image: livekit/livekit-server:latest
+    command: --dev --bind 0.0.0.0
+    ports:
+      - "7880:7880"     # WebSocket (signal)
+      - "7881:7881"     # WebRTC over TCP
+      - "7882:7882/udp" # WebRTC over UDP
+    environment:
+      LIVEKIT_KEYS: "devkey: secretsecretsecretsecretsecretsecret"
+    restart: unless-stopped
+
+  faster-whisper-server:
+    # Speaches exposes faster-whisper through the OpenAI Audio API shape.
+    image: fedirz/faster-whisper-server:latest-cpu
+    ports:
+      - "8001:8000"
+    environment:
+      WHISPER__MODEL: "Systran/faster-whisper-small"
+      ENABLE_UI: "false"
+    restart: unless-stopped
+
+  kokoro-fastapi:
+    # Kokoro-FastAPI exposes Kokoro through the OpenAI Speech API shape.
+    image: ghcr.io/remsky/kokoro-fastapi-cpu:latest
+    ports:
+      - "8880:8880"
+    restart: unless-stopped
